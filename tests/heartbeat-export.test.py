@@ -12,8 +12,8 @@ export = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(export)
 
 
-HEADERS = '| 时间 | 事件发生 | 项目 | ' + ' | '.join(label for label, _ in export.PARAMETERS) + ' |'
-EMPTY_SUFFIX = ' | ' * (len(export.PARAMETERS) + 2) + ' |'
+HEADERS = '| 时间 | 事件发生 | ' + ' | '.join(label.replace('（元）', '') for label, _ in export.PARAMETERS) + ' |'
+EMPTY_SUFFIX = ' | ' * (len(export.PARAMETERS) + 1) + ' |'
 
 
 def at(value):
@@ -21,6 +21,18 @@ def at(value):
 
 
 class HeartbeatExportTests(unittest.TestCase):
+    def test_proactive_decision_is_a_timeline_event_without_other_users_affection(self):
+        snapshot={'state':{},'attempts':[],'events':[],'runtime':{},'proactive':[{
+            'at':at('2026-11-16T12:00:05'),'status':'quiet','name':'熟人','reason':'暂时没有想说的话',
+            'model':'configured-model','affection':65,'usage':{'inputTokens':100,'outputTokens':20}}]}
+        doc=export.render(snapshot,{},export.dt.datetime(2026,11,16,13,tzinfo=export.ZONE))
+        self.assertIn('主动联系：暂不联系',doc)
+        self.assertIn('输入 100',doc)
+        self.assertIn('暂时没有想说的话',doc)
+        row=next(line for line in doc.splitlines() if '主动联系：暂不联系' in line)
+        self.assertNotIn('65',row)
+        self.assertEqual(len(row.split('|')),len(export.PARAMETERS)+4)
+
     def test_default_data_is_the_character_app_and_environment_can_select_another_root(self):
         script=Path(__file__).resolve().parents[1]/'scripts/export-heartbeat.py'
         with tempfile.TemporaryDirectory() as directory:
@@ -139,12 +151,66 @@ class HeartbeatExportTests(unittest.TestCase):
         self.assertNotIn('999', doc)
         self.assertNotIn('未来计划不能写入事件', doc)
         self.assertNotIn('<br>', doc)
-        for row_label in ('数值', '增减', '原因'):
-            self.assertIn(' | ' + row_label + ' | ', doc)
+        self.assertNotIn(' | 增减 | ', doc)
+        self.assertNotIn(' | 原因 | ', doc)
         self.assertNotIn('预计完成的描述', doc)
         completed = next(line for line in doc.splitlines() if '确实完成的小事' in line)
         self.assertTrue(completed.startswith('| 09:20:00 |'))
         self.assertNotIn('确实完成的小事', next(line for line in doc.splitlines() if line.startswith('| 09:00:00 |')))
+
+    def test_one_heartbeat_stacks_metrics_and_escapes_event_text_in_html(self):
+        snapshot={'state':{},'events':[],'attempts':[],'runtime':{},'heartbeats':[
+            {'at':at('2026-11-06T17:33:06'),
+             'before':{'energy':60.64},'after':{'energy':60.05,'mood':{'value':2.41,'kind':'<script>alert(1)</script>'}}}]}
+        doc=export.render(snapshot,{},export.dt.datetime.fromisoformat('2026-11-06T18:00:00+08:00'))
+        rows=[line for line in doc.splitlines() if line.startswith('| 17:33:06 |')]
+        self.assertEqual(len(rows),1)
+        self.assertIn('60.05 / -0.59 / 未单独记录',rows[0])
+        page=export.render_html(doc)
+        self.assertIn('<span class="value" title="数值">60.05</span><span class="change down" title="增减">-0.59</span><span class="reason" title="原因">未单独记录</span>',page.replace('\n',''))
+        self.assertNotIn('<script>',page)
+        self.assertIn('&lt;script&gt;',page)
+        self.assertNotIn('<th scope="col">项目</th>',page)
+        self.assertNotIn('<th scope="col">增减</th>',page)
+        self.assertIn('class="event"',page)
+        self.assertIn('min-width:330px',page)
+
+    def test_heartbeat_shows_actual_activity_wait_reason_weather_and_follow_up_changes(self):
+        weather = {'status': 'current', 'location': {'city': '杭州'}, 'asOf': '2026-11-09T09:00:00+08:00',
+                   'current': {'description': '小雨', 'temperatureC': 10, 'feelsLikeC': 8, 'windMs': 3}}
+        thread = {'id': 'completed', 'topic': '汤勺为什么照倒', 'next': '换一把勺子试试', 'until': at('2026-11-10T20:00:00')}
+        context = {'activity': {'text': '在店里理货', 'certainty': 'planned'},
+                   'waiting': '沿用当前安排，尚未到下一次生活判断', 'nextAt': at('2026-11-09T09:45:00'),
+                   'weather': weather, 'threads': [thread]}
+        snapshot = {'state': {'world': {'threads': [thread]}}, 'events': [], 'runtime': {}, 'attempts': [],
+                    'heartbeats': [{'at': at('2026-11-09T09:07:00'), 'context': context, 'after': {'energy': 70}},
+                                   {'at': at('2026-11-09T09:14:00'), 'context': context,
+                                    'previous': {'context': context}, 'after': {'energy': 69}}]}
+        now = export.dt.datetime.fromisoformat('2026-11-09T09:15:00+08:00')
+        doc = export.render(snapshot, {}, now)
+        first = next(line for line in doc.splitlines() if line.startswith('| 09:07:00 |'))
+        second = next(line for line in doc.splitlines() if line.startswith('| 09:14:00 |'))
+        self.assertIn('当前安排：在店里理货', first)
+        self.assertIn('尚未到下一次生活判断', first)
+        self.assertIn('下次生活判断不早于 09:45:00', first)
+        self.assertIn('所在地天气：杭州，小雨，气温10℃，体感8℃', first)
+        self.assertIn('留待下回：汤勺为什么照倒', first)
+        self.assertNotIn('所在地天气', second, 'unchanged weather is not repeated in every local check')
+        self.assertNotIn('留待下回', second, 'unchanged threads are not repeated in every local check')
+        self.assertIn('Open-Meteo 城市级模式参考', doc)
+        self.assertIn('缓存过期', export.weather_text(weather, now + export.dt.timedelta(minutes=30)))
+        self.assertIn('暂无有效天气资料', export.weather_text(weather, now + export.dt.timedelta(hours=2)))
+        event = export.event_cell({'summary': '试过勺子了', 'followUp': {'topic': thread['topic'], 'status': 'closed'}})
+        self.assertIn('已结束的小事', event)
+
+
+class DreamExportTests(unittest.TestCase):
+    def test_sleep_results_and_dreams_are_distinct_from_real_completed_actions(self):
+        attempt={'status':'committed','usage':None}
+        self.assertIn('没有记得梦境',export.attempt_cell(attempt,{'delta':{'dreamed':False}}))
+        self.assertIn('睡眠心跳',export.attempt_cell(attempt,{'delta':{'dreamed':True,'summary':'杯子飞走了','feeling':'好笑'}}))
+        dream=export.event_cell({'dream':True,'summary':'梦里：杯子飞走了'})
+        self.assertIn('梦境片段',dream);self.assertNotIn('已完成的模拟事件',dream)
 
 
 if __name__ == '__main__':

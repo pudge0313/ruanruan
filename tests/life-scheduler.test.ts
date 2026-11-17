@@ -47,6 +47,11 @@ function fixture() {
     scheduler: () => createLifeScheduler(directory, jobs, () => now),
     advance(ms: number) { now += ms; }, setTime(at: number) { now = at; }, launches: () => launches,
     complete(id: string, result = reply(), state: JobStatus['state'] = 'completed') {
+      const choices=records.get(id)?.life?.choices;
+      if(choices)try {
+        const value=JSON.parse(result.replyText),selected=choices.find(choice=>choice.action===value.action);
+        if(selected&&!value.preferences)result={...result,replyText:JSON.stringify({...value,selectedId:selected.id,preferences:choices.map(choice=>({id:choice.id,score:choice.id===selected.id?100:0}))})};
+      } catch { /* Preserve deliberately malformed fixtures. */ }
       statuses.set(id, { state, phase: state, updatedAt: now, result });
     } };
 }
@@ -120,7 +125,7 @@ test('malformed, failed or stale results never change the world or trap the sche
 
 test('sleep and launch failure retain spending limits and do not depend on a chat daemon', () => {
   const sleeping = fixture();
-  sleeping.setTime(Date.parse('2026-11-02T03:00:00+08:00'));
+  sleeping.setTime(Date.parse('2026-11-02T23:00:00+08:00'));
   assert.equal(sleeping.scheduler().poll().activeJobId, undefined);
   assert.equal(sleeping.launches(), 0);
   const f = fixture();
@@ -164,6 +169,8 @@ test('heartbeat records every scheduled check and model settlement, with only th
   assert.equal(initial.length, 1);
   assert.equal(initial[0].after.administratorAffection, 0.5);
   assert.equal(initial[0].after.finance.cash, f.life.metrics.inspect()!.finance.cash);
+  assert.equal(initial[0].context.activity.certainty, 'planned');
+  assert.equal(initial[0].context.weather.status, 'unknown');
   assert.ok(!JSON.stringify(initial).includes('someone-else'));
   f.advance(1000);
   scheduler.poll();
@@ -180,6 +187,8 @@ test('heartbeat records every scheduled check and model settlement, with only th
   const checks = heartbeatRows(f.directory);
   assert.equal(checks.length, 2);
   assert.equal(checks[1].kind, 'check');
+  assert.match(checks[1].context.waiting, /下一次生活判断/);
+  assert.ok(checks[1].previous.context.activity);
   assert.equal(checks[1].after.finance.cash - checks[1].previous.after.finance.cash, -12);
   assert.ok(checks[1].after.energy < checks[1].previous.after.energy);
 });

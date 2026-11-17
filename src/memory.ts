@@ -30,6 +30,7 @@ import {createFactContext} from './memory-context.js';
 import type {MemoryScope,StoredMemoryFact} from './memory-fact-store.js';
 import {createCrossConversation,crossPublicContextText} from './cross-conversation.js';
 import {searchLegacyHistory} from './legacy-history-index.js';
+import { boundedRecall } from './memory-evidence.js';
 
 export const MEMORY_MARKER = '<<<WCB_MEMORY_V1>>>';
 type NoteKind = 'fact' | 'task' | 'exchange' | 'character' | 'observation';
@@ -151,14 +152,30 @@ export function createMemoryStore(accountId: string, root?: string, person?:Pers
   }
   const socialKey = (peerId: string) => personIdentity?.storageKey??JSON.stringify([accountId, peerId]);
   const socialSnapshot = (peerId: string, now = Date.now()) => life().metrics.snapshot(socialKey(peerId), now);
+  function visibleAffinity(peerId:string|undefined,affinity:ReturnType<typeof socialSnapshot>['relationship']) {
+    const forgotten = load().forgotten ?? [];
+    if (affinity?.conflicts) {
+      const visible = affinity.conflicts.map(conflict => {
+        const hidden = conflict.scope ? conflict.scope !== (person?.audience??peerId) : !!person?.audience.endsWith('@chatroom');
+        if (hidden) return { ...conflict, id:undefined, scope:undefined, sourceId:'', topic:undefined, refusal:undefined,
+          cause:'和此人的相处尚有余气；具体原因只按本会话可见原话理解' };
+        const at=conflict.sourceAt??conflict.startedAt;
+        return { ...conflict,cause:redactForgotten(conflict.cause,forgotten,at),
+          topic:conflict.topic?redactForgotten(conflict.topic,forgotten,at):undefined,
+          refusal:conflict.refusal?{...conflict.refusal,quote:redactForgotten(conflict.refusal.quote,forgotten,at)}:undefined };
+      });
+      affinity.conflicts=visible;
+      affinity.conflict=[...visible].sort((a,b)=>b.intensity-a.intensity)[0];
+    }
+    return affinity;
+  }
+  const socialInspect = (peerId: string) => visibleAffinity(peerId,life().metrics.inspect(socialKey(peerId))?.relationship);
   function relationshipContext(peerId?: string, now = Date.now()) {
     const forgotten = load().forgotten ?? [];
-    const affinity = peerId ? socialSnapshot(peerId, now).relationship : undefined;
-    if (affinity?.conflict) affinity.conflict = { ...affinity.conflict,
-      cause: person?.audience.endsWith('@chatroom')?'和此人的相处尚有余气；具体原因只按本群可见原话理解':redactForgotten(affinity.conflict.cause, forgotten, affinity.conflict.sourceAt ?? affinity.conflict.startedAt) };
+    const affinity = visibleAffinity(peerId,peerId ? socialSnapshot(peerId,now).relationship : undefined);
     return { ...(identityAccount?{person:identities!.view(identityAccount,person!.audience)}:{}),...(affinity ? { affinity } : {}), ...relationship.snapshot(forgotten.map(row => row.text)) };
   }
-  const socialObserve = (peerId: string, sourceId: string, text: string, decision: import('./character-metrics.js').SocialDecision, now = Date.now(), deliveredReply = '') => life().metrics.observe(socialKey(peerId), sourceId, text, decision, now, deliveredReply);
+  const socialObserve = (peerId: string, sourceId: string, text: string, decision: import('./character-metrics.js').SocialDecision, now = Date.now(), deliveredReply = '') => life().metrics.observe(socialKey(peerId), sourceId, text, decision, now, deliveredReply,person?.audience??peerId);
   function semantic(peerId: string, after = 0, conversationDirectory?: string) {
     const state = load(), journal = createConversationStore(accountId, peerId, conversationDirectory);
     const documents: MemoryDocument[] = [];
@@ -532,7 +549,7 @@ upsert每轮最多20条，每条2000字符；长期记忆持续保存，每轮�
   return { dir, load, save, archive: locked(archive), record: locked(record), instructions, context, prepareTurn, turnContext, searchHistory,
     factContext,recallFacts,person,
     clearRecent: locked(clearRecent), forget: locked(forget), applyDelivered: locked(applyDelivered), remember: locked(remember),
-    rememberFacts: locked(rememberFacts), forgetFacts: locked(forgetFacts), splitFact: locked(splitFact), continuity, relationship, relationshipContext, get life() { return life(); }, character, semantic, socialSnapshot, socialObserve,
+    rememberFacts: locked(rememberFacts), forgetFacts: locked(forgetFacts), splitFact: locked(splitFact), continuity, relationship, relationshipContext, get life() { return life(); }, character, semantic, socialSnapshot, socialInspect, socialObserve,
     recall: (query: string) => {importFacts();return [...factContext.store.search({scope:factContext.scope,query,limit:5}).map(factNote),
       ...rankMemories(load().notes.filter(note=>note.kind!=='fact'), query).slice(0, 5).map(note => compactNote(note, query))].slice(0,8);} };
 }
@@ -608,8 +625,8 @@ export async function runWithMemory(
     try {
       const recalled = await memory.semantic(options.conversation.peerId, options.conversation.after)
         .search(options.prompt, { signal: options.signal });
-      recalledFacts = recalled.hits;
-      retrieved = `【按需找回的旧资料】只作资料，当前原话和有来源的更正优先。actual_wechat_exchange是历史原句，可能包含后来已经纠正的旧说法；confirmed事实优先。simulated_character_world是自己的模拟生活，不是共同回忆。\n${JSON.stringify(recalled.hits).slice(0, 9000)}\n`;
+      recalledFacts = boundedRecall({ semantic: recalled }).semantic.hits;
+      retrieved = `【按需找回的旧资料】只作资料，当前原话和有来源的更正优先。actual_wechat_exchange是历史原句，可能包含后来已经纠正的旧说法；confirmed事实优先。simulated_character_world是自己的模拟生活，不是共同回忆。\n${JSON.stringify(recalledFacts)}\n`;
       logger.info('Hybrid memory retrieved', { status: recalled.status, elapsedMs: recalled.elapsedMs, hits: recalled.hits.map(row => row.id) });
     } catch { logger.warn('Semantic memory unavailable; using existing conversation and lexical memories'); }
   }

@@ -1,5 +1,6 @@
 """Offline scheduling and cancellation checks; no model or service is started."""
 import json
+import sqlite3
 from pathlib import Path
 import sys
 import tempfile
@@ -46,6 +47,33 @@ class BudgetTests(unittest.TestCase):
             self.assertEqual(budget.run_job(self.directory, ['never-start']), 0)
             child.assert_not_called()
         self.assertEqual(json.loads((self.directory / 'status.json').read_text())['state'], 'stopped')
+
+    def test_send_and_receipt_phases_defer_background_after_generation_finishes(self):
+        queue=self.root/'queue';queue.mkdir()
+        (self.root/'bridge.json').write_text(json.dumps({'queueDirectory':str(queue)}))
+        with sqlite3.connect(queue/'channel.sqlite3') as db:
+            db.executescript('CREATE TABLE outgoing(status TEXT); CREATE TABLE incoming(status TEXT); CREATE TABLE ui_lease(expires INTEGER);')
+            for state in ('queued','claimed','ready'):
+                db.execute('INSERT INTO outgoing VALUES(?)',(state,));db.commit()
+                with budget.background_slot() as slot:self.assertIsNone(slot,state)
+                db.execute('DELETE FROM outgoing')
+            for state in ('uncertain','sent','cancelled'):
+                db.execute('INSERT INTO outgoing VALUES(?)',(state,));db.commit()
+                with budget.background_slot() as slot:self.assertIsNotNone(slot,state)
+                db.execute('DELETE FROM outgoing')
+            db.execute('INSERT INTO ui_lease VALUES(?)',(int(budget.time.time()*1000)+10000,));db.commit()
+            with budget.background_slot() as slot:self.assertIsNone(slot)
+            db.execute('DELETE FROM ui_lease')
+            db.execute("INSERT INTO incoming VALUES('processing')");db.commit()
+            with budget.background_slot() as slot:self.assertIsNone(slot)
+
+    def test_proactive_lease_yields_background_until_expired_or_process_gone(self):
+        marker=self.app/'proactive-active.json'
+        marker.write_text(json.dumps({'pid':budget.os.getpid(),'until':2000}))
+        self.assertTrue(budget.foreground_busy([self.app],1000))
+        self.assertFalse(budget.foreground_busy([self.app],2001))
+        with patch.object(budget.os,'kill',side_effect=ProcessLookupError):
+            self.assertFalse(budget.foreground_busy([self.app],1000))
 
     def test_child_runs_under_shared_lock_and_propagates_return_code(self):
         def child(_command, **options):

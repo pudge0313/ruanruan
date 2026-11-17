@@ -7,6 +7,7 @@ import { loadPersonaSnapshot } from './persona.js';
 import { logger } from './logger.js';
 import { createHeartbeatLog } from './life-heartbeat-log.js';
 import { beijingTime } from './life-day-plan.js';
+import {readSleepStatus,SLEEP_HEARTBEAT_MS} from './sleep-policy.js';
 
 const defaultJobs = { create: createJob, inspect: inspectJob, launch: launchJob, read: readJob, stopped: stopRequested };
 export const LIFE_ACCOUNT_ID = 'character:ruanruan';
@@ -19,7 +20,7 @@ export function createLifeScheduler(directory = DATA_DIR, jobs = defaultJobs, cl
   mkdirSync(cwd, { recursive: true, mode: 0o700 });
   const checkpoint = join(folder, 'heartbeat-job.json');
   const life = createLifeStore(folder);
-  const heartbeatLog = createHeartbeatLog(folder, life.metrics);
+  const heartbeatLog = createHeartbeatLog(folder, life.metrics, life.heartbeatContext);
   let preparedPeriod: string | undefined;
   // Log failures must not retry a model call or change the world's decisions.
   function audit<T>(action: () => T): T | undefined {
@@ -44,7 +45,8 @@ export function createLifeScheduler(directory = DATA_DIR, jobs = defaultJobs, cl
       if (job.kind !== 'life' || !job.life) throw new Error('Heartbeat checkpoint does not reference a life job');
       const status = jobs.inspect(id);
       if (!isTerminal(status)) {
-        const record = enabled && audit(() => heartbeatLog.due(clock(), LIFE_TICK_MS));
+        const interval=readSleepStatus(folder,clock()).sleeping?SLEEP_HEARTBEAT_MS:LIFE_TICK_MS;
+        const record = enabled && audit(() => heartbeatLog.due(clock(), interval));
         const before = record ? audit(() => heartbeatLog.capture()) : null;
         if (enabled) life.tick(clock());
         if (record) audit(() => heartbeatLog.record(clock(), before ?? null));
@@ -64,16 +66,16 @@ export function createLifeScheduler(directory = DATA_DIR, jobs = defaultJobs, cl
       audit(() => heartbeatLog.finish(job.life!.id, clock(), before ?? null, committed, result.error));
       logger.info('Independent character heartbeat finished', { id, committed, model: job.options?.model,
         inputTokens: result.inputTokens, outputTokens: result.outputTokens });
-      return { delayMs: LIFE_TICK_MS, finishedJobId: id, committed };
+      return { delayMs: life.heartbeatDelay(clock()), finishedJobId: id, committed };
     }
     if (!enabled) return { delayMs: LIFE_TICK_MS };
     const before = audit(() => heartbeatLog.capture());
     // The weekly roster is established locally even while another heartbeat
     // is active; after 08:00 its shift guides today's optional activities.
-    const batch = life.claim(clock(), version === 'ruanruan-core-v6');
+    const batch = readSleepStatus(folder,clock()).sleeping?life.claimSleep(clock()):life.claim(clock(), version === 'ruanruan-core-v6',true);
     if (!batch) {
       audit(() => heartbeatLog.record(clock(), before ?? null));
-      return { delayMs: LIFE_TICK_MS };
+      return { delayMs: life.heartbeatDelay(clock()) };
     }
     try {
       const options = lifeOptions(batch, cwd, directory);

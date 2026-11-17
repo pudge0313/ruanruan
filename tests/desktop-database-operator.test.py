@@ -1,7 +1,9 @@
 """Synthetic local transport tests. Never reads WeChat, invokes models or sends."""
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -130,8 +132,9 @@ class TransportTests(unittest.TestCase):
                 current={'screen':str(before),'geometry':{'X':72,'Y':64,'WIDTH':880,'HEIGHT':640}}
                 if accepted:
                     self.assertEqual(driver.select_mention(reader,current,member,'lease',members=members),'@'+name+'\u2005')
-                    actions=[c.args[0] for c in control.call_args_list]
-                    self.assertEqual(actions[:3],['click','screenshot','click'])
+                    steps=control.call_args_list[0].args[1]['steps']
+                    self.assertEqual([step['action'] for step in steps[:3]],['click','screenshot','click'])
+                    self.assertEqual(steps[1]['name'],'mention-before-lease.png')
                 else:
                     with self.assertRaises(RuntimeError):driver.select_mention(reader,current,member,'lease',members=members)
 
@@ -157,7 +160,9 @@ class TransportTests(unittest.TestCase):
                 current={'screen':str(before),'geometry':{'X':72,'Y':64,'WIDTH':880,'HEIGHT':640}}
                 with self.assertRaisesRegex(RuntimeError,'missing or ambiguous'):
                     driver.select_mention(reader,current,{'username':'alice','name':'Alice'},'lease')
-                self.assertEqual(sum(c.args[0]=='click' for c in control.call_args_list),2,'Only baseline dismissal and editor focus are allowed')
+                control.assert_called_once()
+                steps=control.call_args.args[1]['steps']
+                self.assertEqual(sum(step['action']=='click' for step in steps),2,'Only baseline dismissal and editor focus are allowed')
 
     def test_short_mixed_script_popup_keeps_stable_identity_when_ocr_omits_one_latin_character(self):
         member={'username':'citysky9420','name':'小J'}
@@ -268,6 +273,40 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(run.call_count,3);sleep.assert_called_once_with(.1)
             control.assert_called_once_with('screenshot',{})
 
+    def test_window_discovery_distinguishes_native_chat_from_same_title_webview_and_keeps_real_ambiguity(self):
+        # Execute only fixture binaries, never X11 or Docker. These are the
+        # actual WM_CLASS pairs observed for the two identically titled windows.
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);metadata=root/'windows.json'
+            (root/'xdotool').write_text('#!/usr/bin/python3\nimport os,json,re,sys\n'
+                'assert sys.argv[1:4]==["search","--onlyvisible","--name"] and re.fullmatch(sys.argv[4],"微信")\n'
+                'print("\\n".join(json.load(open(os.environ["RR_WINDOW_FIXTURE"]))))\n')
+            (root/'xprop').write_text('#!/usr/bin/python3\nimport os,json,sys\n'
+                'assert sys.argv[1]=="-id" and sys.argv[3]=="WM_CLASS"\n'
+                'v=json.load(open(os.environ["RR_WINDOW_FIXTURE"]))[sys.argv[2]]\n'
+                'print("WM_CLASS(STRING) = "+", ".join(json.dumps(x) for x in v))\n')
+            for name in ('xdotool','xprop'):(root/name).chmod(0o700)
+            env={**os.environ,'PATH':str(root),'RR_WINDOW_FIXTURE':str(metadata)}
+            for windows,expected in [
+                ({'101':['com.tencent.wechatappex','WeChatAppEx'],'202':['wechat','wechat']},'202'),
+                ({'101':['com.tencent.wechatappex','WeChatAppEx']},None),
+                ({'202':['wechat','wechat'],'303':['wechat','wechat']},None),
+                ({'101':['other','wechat'],'202':['wechat','wechat']},'202')]:
+                with self.subTest(windows=windows):
+                    metadata.write_text(json.dumps(windows))
+                    def run(command):
+                        if command[-3:-1]==['getwindowgeometry','--shell']:
+                            self.assertEqual(command[-1],expected)
+                            return b'X=72\nY=64\nWIDTH=880\nHEIGHT=640\n'
+                        self.assertEqual(command[-3:-1],['sh','-c'])
+                        result=subprocess.run(['/bin/sh','-c',command[-1]],env=env,capture_output=True,check=True)
+                        return result.stdout
+                    with patch.object(driver,'run',side_effect=run) as called,patch.object(driver,'native_window_states',return_value=[]):
+                        if expected:self.assertEqual(driver.window_geometry()['WIDTH'],880)
+                        else:
+                            with self.assertRaisesRegex(RuntimeError,'missing or ambiguous'):driver.window_geometry()
+                            called.assert_called_once()
+
     def test_badwindow_during_geometry_lookup_discovers_a_fresh_window_id(self):
         with patch.object(driver,'run',side_effect=[b'123\n',RuntimeError('BadWindow (invalid Window parameter)'),
              b'456\n',b'X=72\nY=64\nWIDTH=880\nHEIGHT=640\n']) as run,patch.object(driver.time,'sleep'):
@@ -284,7 +323,7 @@ class TransportTests(unittest.TestCase):
     def test_other_errors_and_ambiguous_windows_are_not_retried(self):
         for result in (RuntimeError('Cannot open display'),b'123\n456\n',b''):
             with self.subTest(result=result),patch.object(driver,'run',side_effect=[result]) as run,\
-                 patch.object(driver.time,'sleep') as sleep:
+                 patch.object(driver.time,'sleep') as sleep,patch.object(driver,'native_window_states',return_value=[]):
                 with self.assertRaises(RuntimeError):driver.window_geometry()
                 run.assert_called_once();sleep.assert_not_called()
 
@@ -311,13 +350,14 @@ class TransportTests(unittest.TestCase):
 
     def test_group_search_selects_the_local_group_below_its_section_not_online_suggestions(self):
         def item(text,y):return {'text':text,'score':.99,'box':[[20,y],[120,y],[120,y+20],[20,y+20]]}
-        class Reader:
-            def call(self,*args):return {'items':[item('搜索网络结果',0),item('离线测试群',40),item('群聊',180),item('离线测试群',220)]}
         screen={'ownerVisible':False,'geometry':{'X':72,'Y':64,'WIDTH':880,'HEIGHT':640}}
-        with patch.object(driver,'view',side_effect=[screen,{**screen,'ownerVisible':True}]),patch.object(driver,'control') as control:
-            driver.ensure_owner(Reader(),{'uiLabel':'离线测试群','kind':'group'},'lease')
-            action,args=control.call_args.args
-            self.assertEqual(action,'click');self.assertEqual(args['y'],374)
+        for web,group in [('搜索网络结果','群聊'),('Internet search results','Group Chats')]:
+            class Reader:
+                def call(self,*args):return {'items':[item(web,0),item('离线测试群',40),item(group,180),item('离线测试群',220)]}
+            with self.subTest(group=group),patch.object(driver,'view',side_effect=[screen,{**screen,'ownerVisible':True}]),patch.object(driver,'control') as control:
+                driver.ensure_owner(Reader(),{'uiLabel':'离线测试群','kind':'group'},'lease')
+                action,args=control.call_args.args
+                self.assertEqual(action,'click');self.assertEqual(args['y'],374)
 
     def test_internal_group_id_is_not_used_as_a_gui_search_query(self):
         with patch.object(driver,'control') as control,patch.object(driver,'view') as view:
@@ -350,17 +390,26 @@ class TransportTests(unittest.TestCase):
             with patch.object(driver,'BRIDGE_CONFIG',config),patch.object(driver,'view',side_effect=[screen,{**screen,'ownerVisible':True}]),patch.object(driver,'control') as control:
                 driver.ensure_owner(reader,target,'lease')
                 self.assertEqual(control.call_args.args[1]['y'],294)
-                self.assertIn(('paste_text',{'capture':False,'text':target['uiLabel'],'leaseId':'lease'}),[c.args for c in control.call_args_list])
+                self.assertIn({'action':'paste_text','text':target['uiLabel']},control.call_args_list[0].args[1]['steps'])
 
     def test_web_suggestion_after_contact_heading_is_not_a_second_contact(self):
         def item(text,y):return {'text':text,'score':.99,'box':[[20,y],[120,y],[120,y+20],[20,y+20]]}
-        class Reader:
-            def call(self,*args):return {'items':[item('联系人',0),item('管理者_fixture_owner',48),item('搜索网络结果',99),item('管理者_fixture_owner',129)]}
         screen={'ownerVisible':False,'geometry':{'X':72,'Y':64,'WIDTH':880,'HEIGHT':640}}
-        with patch.object(driver,'view',side_effect=[screen,{**screen,'ownerVisible':True}]),patch.object(driver,'control') as control:
-            driver.ensure_owner(Reader(),{'uiLabel':'管理者_fixture_owner'},'lease')
-            action,args=control.call_args.args
-            self.assertEqual(action,'click');self.assertEqual(args['y'],202)
+        for contact,web in [('联系人','搜索网络结果'),('Contacts','Internet search results')]:
+            class Reader:
+                def call(self,*args):return {'items':[item(contact,0),item('管理者_fixture_owner',48),item(web,99),item('管理者_fixture_owner',129)]}
+            with self.subTest(contact=contact),patch.object(driver,'view',side_effect=[screen,{**screen,'ownerVisible':True}]),patch.object(driver,'control') as control:
+                driver.ensure_owner(Reader(),{'uiLabel':'管理者_fixture_owner'},'lease')
+                action,args=control.call_args.args
+                self.assertEqual(action,'click');self.assertEqual(args['y'],202)
+
+    def test_send_button_accepts_chinese_and_english_at_the_same_ocr_threshold(self):
+        def item(text,score=0.99):return {'text':text,'score':score,'box':[[812,598],[852,598],[852,618],[812,618]]}
+        for label,score,expected in [('发送',.99,1),('Send',.99,1),('send',.99,1),('Send',.79,0),('Send later',.99,0)]:
+            reader=type('Reader',(),{'call':lambda *_:{'items':[item(label,score)]}})()
+            with self.subTest(label=label,score=score),patch.object(driver,'window_geometry',return_value={'X':0,'Y':0,'WIDTH':880,'HEIGHT':640}),patch.object(driver,'control',return_value={'screenshot':'screen'}):
+                result=driver.view(reader,{'uiLabel':'管理者'},full=True)
+                self.assertEqual(len(result['sendButtons']),expected)
 
     def test_uncertain_database_confirmation_never_repeats_a_send(self):
         class Reader:
@@ -543,17 +592,20 @@ class GroupDraftRegressionTests(unittest.TestCase):
             self.assertEqual(driver.send_cycle(None,{},health),0)
         view.assert_not_called()
 
-    def test_idle_security_check_starts_early_and_uses_capture_time_not_ocr_finish(self):
+    def test_idle_chat_refreshes_do_not_repeat_ocr_or_refresh_security_freshness(self):
         from contextlib import nullcontext
         health={'last':100,'failures':0}
         with patch.object(driver,'bridge_call',return_value={'outgoing':[]}),\
              patch.object(driver,'ui_session',side_effect=lambda **_:nullcontext(True)),\
-             patch.object(driver,'view',return_value={'fullInspection':True,'capturedAt':120,'timing':{'fullOcrMs':8000}}) as view,\
+             patch.object(driver,'view') as view,\
+             patch.object(driver,'window_geometry',return_value={'X':0,'Y':0,'WIDTH':880,'HEIGHT':640}) as geometry,\
              patch.object(driver.time,'monotonic',return_value=119):
             self.assertEqual(driver.send_cycle(None,{},health),.2);view.assert_not_called()
             with patch.object(driver.time,'monotonic',return_value=128):driver.send_cycle(None,{},health)
-        view.assert_called_once_with(None,{},full=True)
-        self.assertEqual(health['last'],120)
+            with patch.object(driver.time,'monotonic',return_value=140):
+                for _ in range(10):driver.send_cycle(None,{},health)
+        view.assert_not_called();geometry.assert_called_once()
+        self.assertEqual(health['last'],100)
 
     def test_target_lookup_uses_only_header_and_does_not_ocr_another_chats_full_history(self):
         calls=[]

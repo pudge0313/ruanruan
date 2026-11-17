@@ -24,6 +24,7 @@ stance仅用于明确持续的界限；普通单次选择不记stance，也不�
 state:[{"key":"activity/plan/attention/feeling/openThread","text":"状态内容","replyQuote":"正文原句","validForMinutes":30}]。activity为当前活动，plan为未来意向；有效期上限依次为120/1440/4320/240/10080分钟，结束用0。
 relationship:[{"axis":"familiarity/trust/comfort/openness","effect":"learned/supported/strained/repaired","topic":"事项","meaning":"本轮实际变化","userQuote":"用户原句","replyQuote":"正文原句"}]。
 可选social:{"intent":"chat/joke/vent/help/conflict/closing","effect":"none/bonding/important/disrespect/harassment/repair","mode":"reply|quiet|pause","userQuote":"本轮用户原句","minutes":15}。repair可带repair:"attempt或completed"；completed另需replyQuote为正文里明确已经修复的原句。quiet的正文为空，pause先输出正文后暂停1至120分钟；好感和conflict余气的数值、衰减及修复时机由程序计算，不填写数值。
+负面事项可带topic简述具体事情。incidentId只引用本轮conflicts中可见的已有id，表示继续或修复同一件事；新事项不编id。harassment另需refusal:{"messageId":"本会话此前已发送的拒绝消息id","quote":"其中的连续原话"}；已有同事项refusal可沿用，来源不明则保留不确定，不升级为harassment。程序核对来源，审稿核对是否确实拒绝了同一件事。repair与针对某项余气的积极跟进用incidentId关联对应事项，未指定不自动修复其他事情。
 媒体：选相册用[[ASSET:本轮候选编号]]；确认character_scene的generation_proposed提案用imageRequestId=requestId；取消未发送图片用cancelImageTaskId=对应任务id。每轮至多一个媒体。媒体动作mediaAction由程序计算，状态JSON不填写此字段。未确认的提案不执行，确认生图在文字实际送达后排入后台；回执前不属于已发送。
 引用必须来自本轮双方连续原文，程序绑定实际消息与时间，仅成功投递的状态落库。工具与参数以本轮工具定义为准。`;
 
@@ -67,7 +68,7 @@ export function createCharacterTurnStore(directory: string) {
   }
   function commit(update: CharacterUpdate | undefined, messages: ConversationMessage[], memory: {
     continuity: { validate: Function; commit: Function; meta: Function };
-    relationship: { validate: Function; commit: Function }; life: { followSpokenActivity: Function; observeDialogue: Function };
+    relationship: { validate: Function; commit: Function }; life: { followSpokenActivity: Function; observeDialogue: Function; observePlan?:Function };
   }) {
     const stats = { stances: 0, states: 0, relationships: 0, rejected: 0 };
     const rows = messages.filter(row => row.profile === 'companion');
@@ -102,6 +103,7 @@ export function createCharacterTurnStore(directory: string) {
       const valid = memory.continuity.validate([{ ...entry, evidence: entry.replyQuote, messageId: reply.id }], rows);
       memory.continuity.commit(valid, memory.continuity.meta().through ?? 0);
       if (entry.key === 'activity') memory.life.followSpokenActivity(valid[0]);
+      if (entry.key === 'plan') memory.life.observePlan?.({...valid[0],scope:directory});
       stats.states++;
     });
     for (const entry of update.relationship ?? []) apply(() => {

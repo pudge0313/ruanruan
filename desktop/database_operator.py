@@ -24,16 +24,22 @@ from datetime import datetime
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from wechat_gui import DATA, EXCHANGE, CONTAINER, BASE, control, run, bridge_call, BRIDGE_CONFIG, ui_session
+from wechat_gui import DATA, EXCHANGE, CONTAINER, BASE, control, run, bridge_call, BRIDGE_CONFIG, ui_session, NATIVE_WECHAT_WINDOWS
+from wechat_gui import DesktopCommandError, native_window_states
 from security_notify import detect_notice, notify_control, channel_label
 from model_recovery import ModelRecovery
 from deployment_hold import deployment_held
+from sleep_policy import sleep_status
 from transport_recovery import TransportHealth, RecoveryBackoff, durable_json
 from repair_queue import enqueue_repair, cancel_repair
 
 SETTINGS = DATA/'database.json'
 STATE = DATA/'database-state'
 RECOVERY = ContextVar('wechat_visual_recovery',default=None)
+
+
+class ReaderConnectionError(RuntimeError):
+    """A broken local RPC pipe must be rebuilt by its supervisor."""
 
 
 @contextmanager
@@ -47,6 +53,7 @@ def recovery_scope(settings,delivery=None):
 
 
 def ask_recovery(stage,error,geometry,screen,regions=None,observations=None):
+    if isinstance(error,ReaderConnectionError):raise error
     context=RECOVERY.get()
     if context is None or context.get('halted'):return None
     if 'repairId' not in context:
@@ -137,7 +144,7 @@ class ReaderQueue:
 
 
 class PrivateReader:
-    def __init__(self, settings, purpose='database'):
+    def __init__(self, settings, purpose='database', container_name=None):
         account=settings['accountDirectory']
         args=['docker','run','--rm','-i','--name','ruanruan-wechat-vision' if purpose=='vision' else 'ruanruan-wechat-reader',
               '--network','none','--pid','container:'+CONTAINER,
@@ -168,6 +175,8 @@ class PrivateReader:
             args.extend(['--label','com.docker.compose.project=ruanruan-wechat-desktop',
                          '--label','com.docker.compose.service='+('vision' if purpose=='vision' else 'reader'),
                          '--label','managed-by=database-operator',settings['readerImage']])
+        if container_name is not None:
+            args[args.index('--name')+1]=container_name
         self.queue=ReaderQueue()
         self.process=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=None,bufsize=0)
         self.sequence=0;self.buffer=b'';self.broken=False;self.selector=selectors.DefaultSelector()
@@ -188,7 +197,7 @@ class PrivateReader:
 
     def _call(self, method, args=None, timeout=30):
         if getattr(self,'broken',False):
-            raise RuntimeError('Read-only worker connection is invalid; restart required')
+            raise ReaderConnectionError('Read-only worker connection is invalid; restart required')
         self.sequence+=1
         deadline=time.monotonic()+timeout
         # Bound writes too: a wedged worker may stop reading its pipe.
@@ -228,12 +237,14 @@ class PrivateReader:
                 chunk=os.read(self.process.stdout.fileno(),65536)
                 if not chunk:raise RuntimeError('Read-only worker stopped')
                 self.buffer+=chunk
-        except BaseException:
+        except BaseException as error:
             # Once an exchange starts, an incomplete or malformed response
             # leaves the stream boundary uncertain. Never send another request
             # into that pipe or mistake a late reply for its result. A complete
             # business error frame is safe to consume and does not break stdio.
-            if not consumed:self.broken=True
+            if not consumed:
+                self.broken=True
+                if isinstance(error,Exception):raise ReaderConnectionError(str(error)) from error
             raise
 
     def close(self):
@@ -255,13 +266,36 @@ class ReaderServices:
         return (self.vision if method in ('ocr','blank','green') else self.database).call(method,args,timeout)
 
 
+class DesktopLayoutError(RuntimeError):
+    pass
+
+
+class DesktopWindowUnavailableError(RuntimeError):
+    pass
+
+
+class DesktopWindowMinimizedError(DesktopWindowUnavailableError):
+    pass
+
+
 def window_geometry():
     # X11 windows may disappear while xdotool traverses them. Rediscover on
     # BadWindow only; never retry clicks, sends, or other transport failures.
     for attempt in range(3):
         try:
-            ids=run(BASE+['xdotool','search','--onlyvisible','--name','^微信$']).decode().split()
-            if len(ids)!=1:raise RuntimeError('WeChat main window is missing or ambiguous')
+            # Search/browser children also have the title 微信. Match the native
+            # client's WM_CLASS before applying chat geometry to a window.
+            # Keep discovery in one container call; do not activate or close UI.
+            try:ids=run(BASE+['sh','-c',NATIVE_WECHAT_WINDOWS]).decode().split()
+            except DesktopCommandError as error:
+                if error.returncode!=1 or error.stderr:raise
+                ids=[]
+            if not ids:
+                states=native_window_states(run)
+                if len(states)==1 and states[0][1]=='Iconic':
+                    raise DesktopWindowMinimizedError('WeChat main window is minimized')
+                raise DesktopWindowUnavailableError('WeChat main window is missing or ambiguous; no confirmed minimized window')
+            if len(ids)!=1:raise DesktopWindowUnavailableError('WeChat main window is missing or ambiguous')
             raw=run(BASE+['xdotool','getwindowgeometry','--shell',ids[0]]).decode()
             break
         except RuntimeError as exc:
@@ -315,7 +349,8 @@ def register_routes(routes):
 
 def initialize_reader(current, settings, cursorpath, expected=None, prepare=False):
     cursor=json.loads(cursorpath.read_text()) if cursorpath.exists() else None
-    result=current.call('init',{'settings':settings,'cursor':cursor},timeout=180)
+    sleep=sleep_status(DATA)
+    result=current.call('init',{'settings':{**settings,'pauseGroups':sleep['sleeping'],'groupsSince':int(sleep['groupsSince']/1000)},'cursor':cursor},timeout=180)
     binding={k:result['binding'][k] for k in ('accountDirectory','selfUsername','ownerUsername')}
     if not prepare and binding!=expected:
         raise DesktopSecurityError('Database identity differs from the prepared binding')
@@ -343,6 +378,17 @@ def capture_screen(timings=None):
     screen=control('screenshot',{})['screenshot']
     add_elapsed(timings,'screenshotMs',started)
     return screen,captured
+
+
+def control_sequence(lease, steps, timings=None, *, mention=None):
+    started=time.perf_counter()
+    args={'leaseId':lease,'steps':steps}
+    if mention is not None:args['mention']=mention
+    result=control('sequence',args)
+    add_elapsed(timings,'uiSequenceMs',started)
+    if timings is not None:
+        timings['uiSequenceCalls']=timings.get('uiSequenceCalls',0)+1
+        timings['screenshotMs']=timings.get('screenshotMs',0)+result.get('screenshotMs',0)
 
 
 def measured_read(reader,method,args,timings=None):
@@ -384,12 +430,12 @@ def view(reader, settings, full=False, header_only=False):
         items=measured_read(reader,'ocr',{'path':'/exchange/desktop.png'},timings)['items']
     notice=detect_notice(items,geometry)
     if notice:raise DesktopSecurityError(notice['reason'],notice['kind'],screen)
-    if small:raise RuntimeError('WeChat window is too small for the calibrated layout')
+    if small:raise DesktopLayoutError('WeChat window is too small for the calibrated layout')
     header=[];buttons=[]
     for item in items:
         box=item['box'];cx=sum(p[0] for p in box)/4;cy=sum(p[1] for p in box)/4
         if x+300<=cx<x+w-115 and y+30<=cy<y+80:header.append(item['text'])
-        if normalize_label(item['text'])=='发送' and item['score']>=.8:buttons.append((round(cx),round(cy)))
+        if normalize_label(item['text']).casefold() in ('发送','send') and item['score']>=.8:buttons.append((round(cx),round(cy)))
     return {'screen':screen,'geometry':geometry,
             'ownerVisible':conversation_label_matches(''.join(header),settings),
             'sendButtons':buttons,'capturedAt':captured,'fullInspection':inspected_full,'timing':timings}
@@ -399,6 +445,9 @@ def inspected_view(reader,settings,*,full=False,header_only=False,timings=None,h
     kwargs={'full':True} if full else {'header_only':True} if header_only else {}
     try:current=view(reader,settings,**kwargs)
     except DesktopSecurityError:raise
+    except DesktopLayoutError:raise
+    except DesktopWindowUnavailableError:raise
+    except ReaderConnectionError:raise
     except Exception as error:
         current=model_view(settings,error,header_only=header_only)
         if current is None:raise
@@ -410,28 +459,47 @@ def inspected_view(reader,settings,*,full=False,header_only=False,timings=None,h
     return current
 
 
+def idle_inspected_view(reader,settings,*,timings,health):
+    restored=fitted=False
+    for _ in range(3):
+        try:return inspected_view(reader,settings,full=True,timings=timings,health=health)
+        except DesktopWindowMinimizedError:
+            if restored:raise
+            control('restore_window',{});restored=True
+            print(json.dumps({'event':'window-restored','during':'idle','usesModel':False}),flush=True)
+        except DesktopLayoutError:
+            if fitted:raise
+            control('fit_window',{});fitted=True
+
+
 def ensure_owner(reader, settings, lease, timings=None, health=None):
     if settings.get('kind') == 'group' and settings['uiLabel'].endswith('@chatroom'):
         raise RuntimeError('Group display title is not available in current contact metadata')
     current=inspected_view(reader,settings,header_only=True,timings=timings,health=health)
     if current['ownerVisible']:return current
     g=current['geometry'];x,y=g['X'],g['Y']
-    control('click',{'capture':False,'x':x+145,'y':y+56,'leaseId':lease})
-    control('key',{'capture':False,'key':'ctrl+a','leaseId':lease})
-    control('paste_text',{'capture':False,'text':settings['uiLabel'],'leaseId':lease})
     # Search result is selected by visible exact label, not a guessed first row.
-    capture_screen(timings)
+    control_sequence(lease,[{'action':'click','x':x+145,'y':y+56},
+        {'action':'key','key':'ctrl+a'},
+        {'action':'paste_text','text':settings['uiLabel']},
+        {'action':'screenshot','name':'desktop.png','wait':0}],timings)
     try:items=measured_read(reader,'ocr',{'path':'/exchange/desktop.png','rect':[x+60,y+80,300,min(g['HEIGHT']-100,500)]},timings)['items']
     except RuntimeError:items=[]
     center_y=lambda item:sum(p[1] for p in item['box'])/4
     # Web suggestions can repeat the exact contact label below the local hit.
     # Keep their section boundary so they cannot inherit the "联系人" heading.
-    sections=[i for i in items if normalize_label(i['text']) in
+    section_aliases={'groupchats':'群聊','contacts':'联系人','friends':'好友','recentchats':'最近聊天',
+                     'internetsearchresults':'搜索网络结果','chathistory':'聊天记录',
+                     'officialaccounts':'公众号','miniprograms':'小程序','search':'搜一搜'}
+    def section_name(item):
+        label=normalize_label(item['text'])
+        return section_aliases.get(label.casefold(),label)
+    sections=[i for i in items if section_name(i) in
               ('群聊','联系人','好友','最近聊天','搜索网络结果','聊天记录','公众号','小程序','搜一搜')]
     def local_result(item):
         preceding=[s for s in sections if center_y(s)<center_y(item)]
         if not preceding:return False
-        section=normalize_label(max(preceding,key=center_y)['text'])
+        section=section_name(max(preceding,key=center_y))
         return section in (('群聊','最近聊天') if settings.get('kind')=='group' else ('联系人','好友','最近聊天'))
     exact=[i for i in items if local_result(i) and conversation_label_matches(i['text'],settings,search=True) and i['score']>=.8]
     if len(exact)!=1:
@@ -535,19 +603,15 @@ def select_mention(reader, current, mention, lease, render_names=None, members=N
     x,y,w,h=(current['geometry'][k] for k in ('X','Y','WIDTH','HEIGHT'))
     # A failed previous attempt can leave the popup visible even after its draft
     # is removed. Close it before capturing the baseline used to detect new rows.
-    control('click',{'capture':False,'x':x+w-30,'y':y+200,'leaseId':lease})
-    capture_screen(timings)
     before=EXCHANGE/('mention-before-'+lease+'.png')
-    shutil.copy2(current['screen'],before)
     try:
-        control('click',{'capture':False,'x':x+340,'y':y+h-115,'leaseId':lease})
-        if draft:draft.expect(['@'])
-        control('key',{'capture':False,'key':'at','leaseId':lease})
-        time.sleep(.3)
         if draft:draft.expect(['@','@'+name])
-        control('paste_text',{'capture':False,'text':name,'leaseId':lease})
-        time.sleep(.5)
-        capture_screen(timings)
+        control_sequence(lease,[{'action':'click','x':x+w-30,'y':y+200},
+            {'action':'screenshot','name':before.name,'wait':0},
+            {'action':'click','x':x+340,'y':y+h-115},
+            {'action':'key','key':'at','wait':.38},
+            {'action':'paste_text','text':name,'wait':.58},
+            {'action':'screenshot','name':'desktop.png','wait':0}],timings,mention=mention)
         # Only new popup labels above the editor count, not names in history.
         height=min(h-220,520)
         rect=[x+60,y+h-140-height,w-60,height]
@@ -570,12 +634,11 @@ def select_mention(reader, current, mention, lease, render_names=None, members=N
         box=candidate['box']
         names=render_names or [name]
         if draft:draft.expect(['@'+name,*native_prefixes(names)])
-        control('click',{'capture':False,'x':round(rect[0]+sum(p[0] for p in box)/4),
-            'y':round(rect[1]+sum(p[1] for p in box)/4),'leaseId':lease})
         # Refocus the editor without replacing the selected native mention.
-        control('click',{'capture':False,'x':x+340,'y':y+h-115,'leaseId':lease})
+        control_sequence(lease,[{'action':'click','x':round(rect[0]+sum(p[0] for p in box)/4),
+            'y':round(rect[1]+sum(p[1] for p in box)/4)},
+            {'action':'click','x':x+340,'y':y+h-115}],timings)
         if not verify and not candidate.get('requiresChipCheck'):return
-        control('key',{'capture':False,'key':'ctrl+End','leaseId':lease})
         copied=read_composer(lease).removeprefix('\u2005')
         selected_names=[label for label in names if copied.startswith('@'+label) and copied[len(label)+1:]
                         and all(c in ' \u2005' for c in copied[len(label)+1:])]
@@ -607,6 +670,7 @@ def review_failure(reader, settings, error, delivery=None):
 
 def _review_failure(reader, settings, error, delivery=None):
     """Inspect locally; spend model budget only if inspection itself fails."""
+    if isinstance(error,ReaderConnectionError):raise error
     screen=control('screenshot',{})['screenshot']
     folder=STATE/'recovery';folder.mkdir(parents=True,exist_ok=True,mode=0o700)
     name=(delivery or {}).get('id','transport')+'-'+str(time.time_ns())
@@ -616,6 +680,11 @@ def _review_failure(reader, settings, error, delivery=None):
     except DesktopSecurityError:
         save_json(folder/(name+'.json'),{'error':str(error)[:300],'screenshot':str(saved),'status':'security_or_login'})
         raise
+    except DesktopWindowUnavailableError as inspect_error:
+        save_json(folder/(name+'.json'),{'error':str(error)[:300],'screenshot':str(saved),
+            'status':'window_unavailable','inspectionError':str(inspect_error)})
+        return None
+    except ReaderConnectionError:raise
     except Exception as inspect_error:
         if RECOVERY.get() is None:
             save_json(folder/(name+'.json'),{'error':str(error)[:300],'screenshot':str(saved),'status':'unresolved','inspectionError':str(inspect_error)[:200]})
@@ -685,7 +754,6 @@ def _deliver(reader, settings, delivery, health=None):
                 record_prepared(delivery,prepared)
                 timings['prepareMs']=round((time.perf_counter()-phase)*1000)
                 g=current['geometry'];x,y,w,h=(g[k] for k in ('X','Y','WIDTH','HEIGHT'))
-                control('click',{'capture':False,'x':x+340,'y':y+h-115,'leaseId':lease})
                 if delivery['kind']=='text':
                     requested=delivery.get('mention');mention=prepared.get('mention')
                     if bool(requested)!=bool(mention) or requested and mention.get('username')!=requested['username']:
@@ -699,6 +767,7 @@ def _deliver(reader, settings, delivery, health=None):
                     if mention:select_mention(reader,current,mention,lease,names,
                         prepared.get('mentionMembers',settings.get('members')),draft=owned,verify=False,timings=timings)
                     timings['mentionMs']=round((time.perf_counter()-phase)*1000)
+                    if not mention:control('click',{'capture':False,'x':x+340,'y':y+h-115,'leaseId':lease})
                     prefixes=native_prefixes(names) if mention else ['']
                     expected=[prefix+delivery['text'] for prefix in prefixes]
                     # Keep both pre-paste and post-paste text for a failed paste;
@@ -712,6 +781,7 @@ def _deliver(reader, settings, delivery, health=None):
                     timings['pasteVerifyMs']=round((time.perf_counter()-phase)*1000)
                 else:
                     phase=time.perf_counter()
+                    control('click',{'capture':False,'x':x+340,'y':y+h-115,'leaseId':lease})
                     control('paste_file',{'capture':False,'path':delivery['desktopPath'],'leaseId':lease})
                     timings['pasteVerifyMs']=round((time.perf_counter()-phase)*1000)
                 draft_ready=True
@@ -762,10 +832,22 @@ def _deliver(reader, settings, delivery, health=None):
                     if extended:delivery=extended
                 except Exception:
                     pass  # The failure receipt keeps an expired task terminal.
+            if isinstance(exc,DesktopWindowMinimizedError) and not attempted and attempt==0:
+                try:
+                    control('restore_window',{'leaseId':lease})
+                    inspected_view(reader,settings,full=True,timings=timings,health=health)
+                    print(json.dumps({'event':'window-restored','during':'delivery','delivery':delivery['id'],
+                        'usesModel':False}),flush=True)
+                    continue
+                except DesktopSecurityError as security:
+                    exc=security;fatal=True
+                except Exception as restore_error:exc=restore_error
             try:
-                inspected=None if fatal else review_failure(reader,settings,exc,delivery)
+                inspected=None if fatal or isinstance(exc,ReaderConnectionError) else review_failure(reader,settings,exc,delivery)
             except DesktopSecurityError as security:
                 inspected=None;exc=security;fatal=True
+            except ReaderConnectionError as connection_error:
+                inspected=None;exc=connection_error
             except Exception:
                 inspected=None
             if not fatal and inspected:
@@ -799,6 +881,7 @@ def _deliver(reader, settings, delivery, health=None):
                 issue=UncertainDelivery(str(exc));issue.delivery_id=delivery['id'];raise issue
             record_done(delivery)
             print(json.dumps({'event':'delivery-retained','id':delivery['id'],'error':str(exc)[:200]}),flush=True)
+            if isinstance(exc,ReaderConnectionError):raise exc
             return False
 
 
@@ -828,7 +911,8 @@ def accept_events(events,settings):
 
 
 def ingest(reader, settings, timings=None):
-    batch=reader.call('poll')
+    sleep=sleep_status(DATA)
+    batch=reader.call('poll',{'pauseGroups':sleep['sleeping'],'groupsSince':int(sleep['groupsSince']/1000)})
     if timings is not None:
         rpc=batch.get('_rpcTiming',{})
         for key in ('lockWaitMs','rpcMs'):
@@ -901,7 +985,9 @@ def alert(error, settings):
     except Exception as exc:value['screenshotError']=type(exc).__name__
     if screen:value.setdefault('screenshotPath',screen)
     save_json(STATE/'alert.json',value)
-    if kind in ('security','logout'):
+    if kind=='logout' and settings.get('loginRecovery',{}).get('enabled'):
+        value['notification']={'status':'local-login-recovery','channel':channel_label(settings.get('securityNotifications') or {})}
+    elif kind in ('security','logout'):
         try:value['notification']=notify_control(value,settings['securityNotifications'])
         except Exception as exc:
             value['notification']={'channel':channel_label(settings.get('securityNotifications') or {}),'status':'failed','error':str(exc)[:200]}
@@ -963,8 +1049,60 @@ def reconcile_deliveries(reader):
     return recovered
 
 
+def generation_preflight(reader,settings,health):
+    """One local inspection requested by an active generation, never idle OCR."""
+    app=DATA/'app';folder=app/'ui-preflight'
+    paths=list(folder.glob('*.json')) if folder.is_dir() else []
+    if not paths:return
+    now=time.time()*1000
+    account=json.loads(BRIDGE_CONFIG.read_text()).get('accountId')
+    requested=[]
+    for path in paths:
+        pending=False
+        try:
+            if path.is_symlink() or path.stat().st_size>4096:continue
+            hint=json.loads(path.read_text())
+            if not isinstance(hint,dict):continue
+            identifier=hint.get('jobId')
+            if not isinstance(identifier,str) or not re.fullmatch(r'[0-9a-f-]{36}',identifier) or path.stem!=identifier:continue
+            if hint.get('schemaVersion')!=1 or not account or hint.get('accountId')!=account:continue
+            created,expires=hint.get('requestedAt'),hint.get('expiresAt')
+            if type(created) not in (int,float) or type(expires) not in (int,float) or not now-20000<=created<=now or not now<expires<=created+20000:continue
+            status=json.loads((app/'jobs'/identifier/'status.json').read_text())
+            if not isinstance(status,dict) or status.get('state')!='running':continue
+            if (app/'jobs'/identifier/'stop').exists():continue
+            requested.append(path)
+            pending=True
+        except (OSError,ValueError,TypeError):
+            continue
+        finally:
+            if not pending:path.unlink(missing_ok=True)
+    if not requested:return
+    # Retain fresh requests until half of the 30s inspection lifetime is spent.
+    # This overlaps the replacement scan (typically 6-7s) with generation/review
+    # instead of consuming the hint and blocking on expiry at delivery time.
+    # One attempt per hint, shared across jobs; send freshness stays at 30s.
+    if 0<=time.monotonic()-health.get('last',0)<15:return
+    for path in requested:path.unlink(missing_ok=True)
+    timings={}
+    try:
+        # This optional early path must never call model recovery or select a
+        # conversation. A later send still performs its own target/button checks.
+        current=view(reader,settings,full=True)
+        timings=current.get('timing',{})
+        if current.get('fullInspection'):
+            health.update(last=current['capturedAt'],lastWindowCheck=current['capturedAt'],failures=0)
+        print(json.dumps({'event':'security-check','during':'generation','jobs':len(requested),**timings}),flush=True)
+    except (DesktopSecurityError,ReaderConnectionError):
+        health['last']=0.0
+        raise
+    except Exception as error:
+        health['last']=0.0
+        print(json.dumps({'event':'generation-preflight-deferred','error':type(error).__name__}),flush=True)
+
+
 def send_cycle(reader,settings,health):
-    """Use idle time for security OCR; keep only expired checks on send's path."""
+    """Batch chat through the database; inspect the GUI when sending needs it."""
     if deployment_held():return .2
     status=bridge_call('status',{})
     if status.get('receivePaused',False):return None
@@ -984,7 +1122,7 @@ def send_cycle(reader,settings,health):
                 manual_revision=manual['sessionId']+':'+str(manual.get('endedAt') or '')
             if manual_revision and health.get('manualRevision')!=manual_revision:
                 health['last']=0.0;timings={}
-                inspected_view(reader,settings,full=True,timings=timings,health=health)
+                idle_inspected_view(reader,settings,timings=timings,health=health)
                 # Only a successful check authorizes the next automatic UI
                 # workflow; a failed check must be repeated on the next cycle.
                 health['manualRevision']=manual_revision
@@ -993,23 +1131,21 @@ def send_cycle(reader,settings,health):
                 delivery=bridge_call('next-delivery',{}).get('delivery')
                 if delivery and deliver(reader,settings,delivery,health):
                     return 0
-            # Start early while no reply is ready: the previous full OCR took
-            # about eight seconds. The 30-second preflight expiry remains the
-            # backstop during a busy queue or unusually long UI operation.
-            if time.monotonic()-health['last']>=20:
-                check_started=time.monotonic();timings={}
+            generation_preflight(reader,settings,health)
+            # Incoming chat changes invalidate full-screen OCR caches. Do not
+            # rescan every refreshed history while waiting for the next reply.
+            # Send preflight still requires a full check within 30 seconds.
+            # Idle X11 checks keep minimized-window recovery independent of chat.
+            if time.monotonic()-health.get('lastWindowCheck',health['last'])>=20:
+                health['lastWindowCheck']=time.monotonic()
                 try:
-                    inspected_view(reader,settings,full=True,timings=timings,health=health)
-                    health['failures']=0
-                except DesktopSecurityError:raise
-                except Exception as exc:
-                    inspected=review_failure(reader,settings,exc)
-                    if inspected:
-                        health.update(last=inspected.get('capturedAt',check_started),failures=0)
-                    else:
-                        health['failures']+=1
-                        if health['failures']>=3:raise
-                print(json.dumps({'event':'security-check','during':'idle',**timings}),flush=True)
+                    geometry=window_geometry()
+                    if geometry['WIDTH']<800 or geometry['HEIGHT']<600:
+                        raise DesktopLayoutError('WeChat window is too small for the calibrated layout')
+                except (DesktopWindowMinimizedError,DesktopLayoutError):
+                    timings={}
+                    idle_inspected_view(reader,settings,timings=timings,health=health)
+                    print(json.dumps({'event':'security-check','during':'window-recovery',**timings}),flush=True)
     return .2
 
 

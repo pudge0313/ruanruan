@@ -47,6 +47,25 @@ test('ordinary replies avoid semantic retrieval while explicit recollection carr
   });
   assert.equal(retrievals, 1);
   assert.equal(needsPastMemory('看看这张图'), false);
+  assert.equal(needsPastMemory('最早我们是怎么认识的啊'),true);
+  assert.equal(needsPastMemory('咱俩怎么加上的'),true);
+});
+
+test('continuing context omits repeated definitions but preserves evidence and restores definitions after compaction', () => {
+  const facts:CharacterTurnFacts={now:'2026-11-16 15:00',timezone:'Asia/Shanghai',state:{life:{metrics:{energy:40}}},
+    notes:[{id:'note',text:'用户喜欢茶',source:{quote:'我喜欢茶'}}],facts:[{subjectId:'user',value:'茶',scope:'private'}],
+    recalled:[{id:'old',text:'上次喝的绿茶'}],references:'引用中的当前更正',recent:[]};
+  const original=JSON.stringify(facts),snapshot={threadId:'continued',state:facts.state};
+  const full=characterContextPrompt(facts),delta=characterContextPrompt(facts,snapshot,'continued');
+  const compacted=characterContextPrompt(facts,snapshot,'continued',1000);
+  assert.match(full,/facts按subjectId分清人物/);assert.match(compacted,/facts按subjectId分清人物/);
+  assert.doesNotMatch(delta,/facts按subjectId分清人物|interaction.relationship是当前关系/);
+  for(const text of ['用户喜欢茶','我喜欢茶','上次喝的绿茶','引用中的当前更正','"scope":"private"','2026-11-16 15:00']) {
+    assert.ok(delta.includes(text));assert.ok(compacted.includes(text));
+  }
+  assert.match(delta,/null清除，数组整体替换/);
+  assert.ok(Buffer.byteLength(delta)<Buffer.byteLength(full));
+  assert.equal(JSON.stringify(facts),original);
 });
 
 test('generation retains complete review facts while only appending changed state to the continuing thread', async t => {

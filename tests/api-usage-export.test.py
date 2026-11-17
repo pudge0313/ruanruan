@@ -27,6 +27,19 @@ class UsageTests(unittest.TestCase):
         self.write('jobs/'+id+'/status.json',{'state':'completed','updatedAt':self.at,'result':{'inputTokens':100,'cachedInputTokens':80,
           'outputTokens':10,'usageDetails':{'scope':'reported_requests','raw':[{'last':{'inputTokens':100}}]},**changes}})
 
+    def test_reply_decision_usage_is_separate_and_skipped_generation_is_not_counted(self):
+        decision={'at':self.at,'provider':'openai','model':'gpt-5.6-luna','status':'decided',
+            'shouldReply':False,'inputTokens':90,'outputTokens':12,'reasoningOutputTokens':0}
+        self.job('quiet-gate',generationSkipped=True,replyDecision=decision)
+        self.job('reply-gate',replyDecision={**decision,'shouldReply':True})
+        report=usage.export_day(self.day,[self.root])
+        rows=report['rows']
+        self.assertEqual(len(rows),3)
+        gates=[row for row in rows if row['stage']=='reply_decision']
+        self.assertEqual(len(gates),2)
+        self.assertTrue(all(row['model']=='gpt-5.6-luna' for row in gates))
+        self.assertEqual([row['taskId'] for row in rows if row['stage']=='chat'],['reply-gate'])
+
     def test_default_usage_roots_include_only_the_character_or_explicit_environment(self):
         with patch.dict(usage.os.environ,{},clear=True),patch.object(usage.Path,'home',return_value=self.root):
             self.assertEqual(usage.default_roots(),[self.root/'.wechat-codex-desktop/app'])

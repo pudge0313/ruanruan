@@ -4,7 +4,7 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
-import {createCharacterMetrics,validSocialDecision,type SocialDecision} from '../src/character-metrics.js';
+import {createCharacterMetrics,validSocialDecision,socialIncidentId,type SocialDecision} from '../src/character-metrics.js';
 const now=Date.parse('2026-10-30T09:00:00+08:00');
 function fixture(t:any){const dir=mkdtempSync(join(tmpdir(),'metrics-test-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));return createCharacterMetrics(dir);}
 function closePeer(t:any,affection=120){
@@ -15,8 +15,9 @@ function closePeer(t:any,affection=120){
  db.prepare('UPDATE peers SET value=? WHERE id=?').run(JSON.stringify({...row,affection}),'p');db.close();
  return {metrics,dir};
 }
-const coercion:SocialDecision={intent:'conflict',effect:'harassment',mode:'reply',userQuote:'我不管你愿不愿意 必须发'};
-const apology:SocialDecision={intent:'conflict',effect:'repair',mode:'reply',repair:'attempt',userQuote:'抱歉 不催了'};
+const refusal={messageId:'out:photo-refusal',quote:'这次不想发照片'};
+const coercion:SocialDecision={intent:'conflict',effect:'harassment',mode:'reply',userQuote:'我不管你愿不愿意 必须发',topic:'强迫发照片',refusal};
+const apology:SocialDecision={intent:'conflict',effect:'repair',mode:'reply',repair:'attempt',userQuote:'抱歉 不催了',incidentId:socialIncidentId('p',refusal.messageId)};
 
 test('inspection neither advances the world nor creates or decays relationships', t => {
  const {metrics:m,dir}=closePeer(t,120);
@@ -98,7 +99,7 @@ test('affinity affects recovery pace but never exempts explicit coercion, and di
  }
  assert.equal(low.snapshot('p',now).relationship!.conflict!.intensity,high.snapshot('p',now).relationship!.conflict!.intensity);
  assert.ok(high.snapshot('p',now+3600000).relationship!.conflict!.intensity<low.snapshot('p',now+3600000).relationship!.conflict!.intensity);
- const at=now+3600000,good:SocialDecision={intent:'chat',effect:'bonding',mode:'reply',userQuote:'这件事我记住了'};
+ const at=now+3600000,good:SocialDecision={intent:'chat',effect:'bonding',mode:'reply',userQuote:'这件事我记住了',incidentId:apology.incidentId};
  high.observe('p','follow-through',good.userQuote,good,at);
  const one=high.snapshot('p',at).relationship!.conflict!.intensity;
  for(let i=0;i<30;i++)high.observe('p','more-'+i,'新说法'+i,{...good,userQuote:'新说法'+i},at);
@@ -112,9 +113,50 @@ test('elapsed time, sleep and monthly ledgers do not depend on polling frequency
  const end=Date.parse('2026-11-01T09:00:00+08:00');
  for(let time=now+7*60000;time<end;time+=7*60000)b.snapshot('a',time);
  const one=a.snapshot('a',end),many=b.snapshot('a',end);
- assert.deepEqual(one,many);assert.equal(a.ledger().filter(x=>x.category==='salary').length,1);
- assert.equal(one.finance.savings,1200);a.snapshot('a',end);assert.equal(a.ledger().filter(x=>x.category==='salary').length,1);
+ assert.deepEqual(one,many);assert.equal(a.ledger().filter(x=>x.category==='salary').length,0);
+ assert.equal(one.finance.savings,1200);a.snapshot('a',end);assert.equal(a.ledger().filter(x=>x.category==='salary').length,0);
  assert.ok(one.mood.value>=-10&&one.mood.value<=10);
+});
+test('salary is paid on the 15th while rent stays on the 1st, with one settlement across restarts',t=>{
+ const dir=mkdtempSync(join(tmpdir(),'payday-test-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ let m=createCharacterMetrics(dir);m.snapshot(undefined,Date.parse('2026-10-31T23:59:00+08:00'));
+ const first=m.snapshot(undefined,Date.parse('2026-11-01T00:00:00+08:00'));
+ assert.equal(first.finance.salaryDay,15);assert.equal(first.finance.rentDay,1);
+ assert.equal(first.finance.nextSalaryDate,'2026-11-15');
+ assert.equal(m.ledger().filter(row=>row.category==='salary').length,0);
+ assert.equal(m.ledger().filter(row=>row.category==='rent').length,1);
+ const payday=Date.parse('2026-11-15T00:00:00+08:00');m.snapshot(undefined,payday-1);
+ const before=m.inspect()!.finance.cash;
+ m=createCharacterMetrics(dir);const paid=m.snapshot(undefined,payday);
+ assert.equal(paid.finance.cash,before+6000);assert.equal(paid.finance.nextSalaryDate,'2026-12-15');
+ assert.equal(m.ledger().find(row=>row.category==='salary')!.at,payday);
+ assert.equal(createCharacterMetrics(dir).snapshot(undefined,payday).finance.cash,paid.finance.cash);
+ assert.equal(m.ledger().filter(row=>row.category==='salary').length,1);
+});
+test('moving payday preserves a legacy salary and reserves money until the next actual payment',t=>{
+ const dir=mkdtempSync(join(tmpdir(),'payday-migration-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const old=createCharacterMetrics(dir,{salaryDay:1});old.snapshot(undefined,Date.parse('2026-10-31T23:59:00+08:00'));
+ old.snapshot(undefined,Date.parse('2026-11-01T00:00:00+08:00'));
+ const m=createCharacterMetrics(dir,{salaryDay:15});
+ assert.equal(m.snapshot(undefined,Date.parse('2026-11-06T12:00:00+08:00')).finance.nextSalaryDate,'2026-12-15');
+ m.snapshot(undefined,Date.parse('2026-11-15T00:00:00+08:00'));
+ assert.equal(m.ledger().filter(row=>row.category==='salary').length,1);
+ m.snapshot(undefined,Date.parse('2026-12-15T00:00:00+08:00'));
+ assert.equal(m.ledger().filter(row=>row.category==='salary').length,2);
+});
+test('daily meals are charged 9/18/18 automatically and repeated checks cannot charge again',t=>{
+ const m=fixture(t),at=(hour:number)=>Date.parse(`2026-11-06T${String(hour).padStart(2,'0')}:00:00+08:00`);
+ m.snapshot(undefined,at(7));
+ for(const hour of [8,13,20,20])m.snapshot(undefined,at(hour));
+ assert.deepEqual(m.ledger().filter(row=>row.category==='food').map(row=>row.amount),[-9,-18,-18]);
+});
+test('spendable money keeps month-start bills and savings available before the next payday',t=>{
+ const m=fixture(t),at=Date.parse('2026-11-16T00:00:00+08:00');
+ const before=m.snapshot(undefined,at);
+ assert.equal(before.finance.nextSalaryDate,'2026-12-15');
+ assert.equal(before.finance.reserved,29*51+300+1500+200+1200);
+ assert.equal(m.spend('too-much',before.finance.spendable+1,'shopping','不能占用房租',at),false);
+ assert.equal(m.inspect()!.finance.cash,before.finance.cash,'reserving money is not an immediate debit');
 });
 test('purchase respects forecast budget and cannot charge twice',t=>{
  const m=fixture(t);const before=m.snapshot(undefined,now);
@@ -124,7 +166,7 @@ test('purchase respects forecast budget and cannot charge twice',t=>{
  assert.equal(m.snapshot(undefined,now).finance.cash,before.finance.cash-100);
 });
 test('real input evidence, peer separation, monotonic recovery and no private quote leakage',t=>{
- const m=fixture(t);const event:SocialDecision={intent:'conflict',effect:'harassment',mode:'pause',minutes:15,userQuote:'私人事件暗号'};
+ const m=fixture(t);const event:SocialDecision={intent:'conflict',effect:'harassment',mode:'pause',minutes:15,userQuote:'私人事件暗号',refusal};
  m.snapshot('a',now);m.observe('a','1',event.userQuote,event,now);m.observe('a','2',event.userQuote,event,now);
  assert.equal(m.snapshot('a',now).relationship?.affection,-6);
  assert.equal(m.snapshot('b',now).relationship?.affection,0);
@@ -147,7 +189,7 @@ test('rest restores energy and midnight does not reset it to 70',t=>{
  const night=m.snapshot(undefined,evening+2*3600000);assert.notEqual(night.energy,70);
 });
 test('frequent chat snapshots do not erase slow affection recovery',t=>{
- const a=fixture(t),b=fixture(t),event:SocialDecision={intent:'conflict',effect:'harassment',mode:'reply',userQuote:'测试攻击原话'};
+ const a=fixture(t),b=fixture(t),event:SocialDecision={intent:'conflict',effect:'harassment',mode:'reply',userQuote:'测试攻击原话',refusal};
  a.observe('p','1',event.userQuote,event,now);b.observe('p','1',event.userQuote,event,now);
  const end=now+2*3600000;for(let at=now+30000;at<end;at+=30000)b.snapshot('p',at);
  assert.deepEqual(a.snapshot('p',end),b.snapshot('p',end));
@@ -185,4 +227,50 @@ test('negative messages are capped per peer over two hours while conflict remain
  const before=m.snapshot('p',later).relationship!.affection;
  m.observe('p','new-incident',coercion.userQuote,coercion,later);
  assert.equal(m.snapshot('p',later).relationship!.affection,Math.round((before-4)*100)/100);
+});
+
+test('unrelated incidents keep their own severity, repetitions, decay and repair',t=>{
+ const m=closePeer(t).metrics;
+ m.observe('p','photo-pressure',coercion.userQuote,coercion,now);
+ const first=m.snapshot('p',now).relationship!.conflict!;
+ const rude:SocialDecision={intent:'conflict',effect:'disrespect',mode:'reply',userQuote:'你挑的东西真没品',topic:'贬低选物'};
+ m.observe('p','rude',rude.userQuote,rude,now+5*3600000);
+ let state=m.snapshot('p',now+5*3600000).relationship!;
+ assert.equal(state.conflicts?.length,2);
+ const second=state.conflicts!.find(row=>row.sourceId==='rude')!;
+ assert.equal(second.severity,'disrespect');assert.equal(second.repetitions,1);
+ assert.equal(state.conflicts!.find(row=>row.id===first.id)!.repetitions,1);
+ const later=now+6*3600000;
+ m.observe('p','photo-repaired',apology.userQuote,{...apology,repair:'completed',replyQuote:'照片这事说开了'},later,'照片这事说开了');
+ state=m.snapshot('p',later).relationship!;
+ assert.ok(!state.conflicts?.some(row=>row.id===first.id));
+ assert.ok(state.conflicts?.some(row=>row.id===second.id),'repair does not close another still-active incident');
+});
+
+test('repair cannot target another scope, and new unlabeled incidents do not prolong legacy conflict',t=>{
+ const {metrics:m,dir}=closePeer(t);
+ m.observe('p','private-pressure',coercion.userQuote,coercion,now,'','private-chat');
+ const original=m.snapshot('p',now).relationship!.conflict!;
+ m.observe('p','foreign-repair',apology.userQuote,{...apology,incidentId:original.id},now,'','group-chat');
+ assert.equal(m.snapshot('p',now).relationship!.conflict!.apologyAt,undefined);
+ const db=new DatabaseSync(join(dir,'metrics.sqlite3'));
+ const r=JSON.parse(String(db.prepare('SELECT value FROM peers WHERE id=?').get('p')!.value));
+ delete r.conflicts;delete r.conflict.id;delete r.conflict.scope;
+ db.prepare('UPDATE peers SET value=? WHERE id=?').run(JSON.stringify(r),'p');db.close();
+ const insult:SocialDecision={intent:'conflict',effect:'disrespect',mode:'reply',userQuote:'你就是没眼光'};
+ m.observe('p','new-insult',insult.userQuote,insult,now);
+ const state=m.snapshot('p',now).relationship!;
+ assert.equal(state.conflicts!.length,2);
+ assert.equal(state.conflicts!.find(row=>row.sourceId==='new-insult')!.severity,'disrespect');
+ assert.equal(state.conflicts!.find(row=>row.sourceId==='private-pressure')!.repetitions,1);
+});
+
+test('missing refusal evidence does not create harassment damage; repeated delivery remains idempotent',t=>{
+ const m=fixture(t),ordinary:SocialDecision={intent:'chat',effect:'harassment',mode:'pause',minutes:15,userQuote:'那就发句文字吧'};
+ m.observe('p','ordinary',ordinary.userQuote,ordinary,now);
+ const state=m.snapshot('p',now);
+ assert.equal(state.relationship!.affection,0);assert.equal(state.relationship!.conflict,undefined);
+ assert.equal(state.relationship!.pausedUntil,0);
+ assert.equal(state.mood.value,0);
+ assert.equal(m.observe('p','ordinary',ordinary.userQuote,{...ordinary,refusal},now),false);
 });

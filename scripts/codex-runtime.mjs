@@ -23,6 +23,17 @@ const codex = spawn('codex', ['app-server', ...registration.args], {
 const clients = new Map();
 const pending = new Map();
 const requests = new Map();
+const cancelOnDisconnect = new WeakSet();
+const ownedTurns = new Map();
+function ownTurn(socket, threadId, turnId) {
+  if (!cancelOnDisconnect.has(socket) || !threadId || !turnId) return;
+  if (socket.destroyed) interruptDetachedTurn(threadId, turnId);
+  else ownedTurns.set(`${threadId}:${turnId}`, {socket, threadId, turnId});
+}
+function interruptDetachedTurn(threadId, turnId) {
+  void maintenanceRpc('turn/interrupt', {threadId, turnId})
+    .catch(error => console.error('Detached bounded turn cancellation failed:', String(error)));
+}
 const maintenanceRequests = new Map();
 // Ephemeral threads stay loaded in this server but have no rollout to resume
 // from disk. Keep their current metadata for later workers in the same run.
@@ -52,12 +63,22 @@ upstream.on('line', line => {
     if (!owner) return;
     pending.delete(value.id);
     const thread = value.result?.thread?.id;
+    if (owner.method === 'turn/start') ownTurn(owner.socket, owner.threadId, value.result?.turn?.id);
     if (value.result?.thread?.ephemeral) ephemeralThreads.set(thread, value.result);
     if (thread) clients.get(owner.socket)?.add(thread);
     reply(owner.socket, { ...value, id: owner.id });
     return;
   }
   const thread = value.params?.threadId ?? value.params?.thread?.id;
+  if (value.method === 'turn/started') {
+    const owner = [...pending.values()].find(item => item.method === 'turn/start' && item.threadId === thread);
+    if (owner) ownTurn(owner.socket, thread, value.params?.turn?.id);
+  }
+  if (value.method === 'turn/completed' || value.method === 'thread/closed'
+    || value.method === 'thread/status/changed' && value.params?.status?.type === 'idle') {
+    for (const [key, turn] of ownedTurns) if (turn.threadId === thread
+      && (value.method !== 'turn/completed' || turn.turnId === value.params?.turn?.id)) ownedTurns.delete(key);
+  }
   if (value.method === 'thread/status/changed' && ephemeralThreads.has(thread)) {
     ephemeralThreads.get(thread).thread.status = value.params.status;
   }
@@ -99,7 +120,10 @@ const server = createServer(socket => {
   createInterface({ input: socket }).on('line', line => {
     let value;
     try { value = JSON.parse(line); } catch { return; }
-    if (value.method === 'initialize') { reply(socket, { id: value.id, result: capabilities }); return; }
+    if (value.method === 'initialize') {
+      if (value.params?.clientInfo?.name === 'wechat_codex_bounded') cancelOnDisconnect.add(socket);
+      reply(socket, { id: value.id, result: capabilities }); return;
+    }
     if (value.method === 'initialized') return;
     if (!value.method && requests.get(value.id) === socket) { requests.delete(value.id); send(value); return; }
     if (!allowed.has(value.method)) { reply(socket, { id: value.id, error: { code: -32601, message: 'Unsupported runtime request' } }); return; }
@@ -112,13 +136,20 @@ const server = createServer(socket => {
       return;
     }
     const id = `request-${++sequence}`;
-    pending.set(id, { socket, id: value.id });
+    pending.set(id, { socket, id: value.id, method: value.method, threadId: value.params?.threadId });
     send({ ...value, id });
   });
   socket.on('error', () => {});
   socket.on('close', () => {
     clients.delete(socket);
-    for (const [id, owner] of pending) if (owner.socket === socket) pending.delete(id);
+    for (const [key, turn] of ownedTurns) if (turn.socket === socket) {
+      ownedTurns.delete(key); interruptDetachedTurn(turn.threadId, turn.turnId);
+    }
+    for (const [id, owner] of pending) if (owner.socket === socket) {
+      // Keep a submitted start until its response supplies the actual turn ID;
+      // a killed worker must not leave a late-starting generation orphaned.
+      if (owner.method !== 'turn/start' || !cancelOnDisconnect.has(socket)) pending.delete(id);
+    }
     for (const [id, owner] of requests) if (owner === socket) {
       requests.delete(id); send({ id, error: { code: -32603, message: 'WeChat job disconnected' } });
     }

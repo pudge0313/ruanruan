@@ -1,6 +1,6 @@
 {
   "name": "wechat-codex",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Ruanruan personal WeChat character via the official desktop client",
   "type": "module",
   "engines": {
@@ -9,6 +9,8 @@
   "scripts": {
     "build": "tsc",
     "build:desktop": "tsc --outDir dist-desktop",
+    "build:live": "tsc --outDir dist-live",
+    "start:live": "node dist-live/src/live/server.js",
     "postinstall": "npm run build",
     "start": "node dist/src/main.js",
     "dev": "tsc --watch",

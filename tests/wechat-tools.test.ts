@@ -26,6 +26,8 @@ test('scene selection and sourced recall survive replacing the runtime without a
   const legacy = await host.call('memory_recall', { query: '咖啡店' }) as any;
   assert.equal(legacy.history[0].delivery, 'legacy_not_verified');
   assert.match(legacy.history[0].assistant, /地铁/);
+  assert.deepEqual(host.recalledMemory[0].result,legacy);
+  assert.deepEqual(host.recalledMemory[0].scope,{accountId:'bot',peerId:'owner',roomId:undefined});
   const scene = await host.call('character_scene', { query: '抱猫' }) as any;
   assert.equal(scene.status, 'found');
   assert.equal(scene.candidates[0].file, undefined);
@@ -44,4 +46,15 @@ test('scene selection and sourced recall survive replacing the runtime without a
   assert.equal(handoff.handoff[0].source, 'saved_summary');
   await assert.rejects(host.call('character_scene', { query: '', kind: 'unknown' }));
   await assert.rejects(host.call('unknown', { query: '' }));
+});
+
+test('forgetting clears already-returned recall evidence before the turn is reviewed',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'recall-forget-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const memory=createMemoryStore('recall-forget',root);
+  memory.remember('mint','我喜欢薄荷','source');
+  const tools=createWechatTools('recall-forget','owner',{directory:root,memoryRoot:root,currentUser:'忘掉我喜欢薄荷'});
+  await tools.call('memory_recall',{query:'薄荷'});
+  assert.match(JSON.stringify(tools.recalledMemory),/我喜欢薄荷/);
+  assert.deepEqual(await tools.call('memory_update',{operation:'forget',id:'mint'}),{removed:true,id:'mint'});
+  assert.deepEqual(tools.recalledMemory,[]);assert.equal(tools.forgotten,true);
 });

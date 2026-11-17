@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { ConversationMessage } from '../src/conversation.js';
 const root = mkdtempSync(join(tmpdir(), 'sharing-choice-'));
 process.env.WCB_DATA_DIR = root;
@@ -22,7 +23,13 @@ function save(memory: ReturnType<typeof createMemoryStore>, kind: 'choice' | 'bo
 
 test('a temporary refusal remains in history without being pinned as current policy, including legacy records', () => {
   const memory = createMemoryStore('choice');
-  assert.equal(save(memory, undefined, 'declined', '这次不想发。').stances, 1);
+  assert.equal(save(memory, undefined, 'declined', '这次不想发。').stances, 0);
+  // Old versions did persist choices. They remain readable as historical rows,
+  // but are excluded from current boundaries even after reopening the store.
+  const db=new DatabaseSync(join(memory.dir,'character-turn.sqlite3'));
+  db.exec('CREATE TABLE IF NOT EXISTS stances(id TEXT PRIMARY KEY,topic TEXT,at INTEGER,value TEXT)');
+  db.prepare('INSERT INTO stances VALUES(?,?,?,?)').run('legacy','照片分享',at,JSON.stringify({
+    topic:'照片分享',scope:'topic',sharing:'declined',meaning:'这次不想发。',at}));db.close();
   const context = memory.character.context([], at + 1000);
   assert.deepEqual(context, {boundaries: []});
   assert.equal(memory.character.snapshot([], at + 1000)[0].kind, 'choice');
@@ -35,7 +42,7 @@ test('a later voluntary choice replaces the old choice without fabricating a rel
   save(memory, 'choice', 'open', '现在又想给你看看了。', at + 1000);
   const context = memory.character.context([], at + 2000);
   const history=memory.character.snapshot([], at + 2000);
-  assert.equal(history.length, 1); assert.equal(history[0].sharing, 'open');
+  assert.equal(history.length, 0,'single-turn choices stay in delivered dialogue rather than pinned state');
   assert.deepEqual(context, {boundaries: []});
   assert.equal(context.boundaries.length, 0); assert.equal(memory.relationship.snapshot().axes.openness.boundaries.length, 0);
 });

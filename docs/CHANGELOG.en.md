@@ -1,0 +1,47 @@
+# Changelog
+
+[简体中文](../CHANGELOG.md) | **English**
+
+## V1.1.0 — 2026-11-17
+
+This release publishes the current Ruanruan source snapshot. The repository remains ruanruan. Software and persona editions are independent: V2 stays active and V1 remains available.
+
+### Conversation and latency
+
+- API-based M0 participation decisions for ambient group chat, with local bypass for eligible genuine private messages and native mentions/quotes.
+- Fixed 15-second ambient group batching; direct interactions retain a two-second per-speaker quiet window. Database intake does not OCR every message.
+- Direct Responses requests for API-backed M2 and re-review. Quiet decisions and limited simple social exchanges use local validation; other text receives fact review. M1/M3 keep their runner.
+- Generation owns emotion, relationships and voice. Review checks explicit factual contradictions, bookkeeping and actions; missing records alone do not reject a reply.
+- Overlapped UI preflight, final destination/text/mention/receipt verification, and a shared foreground deadline.
+
+### Life, recovery and interfaces
+
+- Fifteen-minute awake checks and two-hour sleeping checks, paused group processing during sleep, and a multiple-message private wake threshold.
+- Weekly roster, weather, financial settlement and delivered plans feed life state; dreams remain separate.
+- Minimized-window recovery, local OCR/RPC recovery and optional default-account login attempts. QR scans, phone confirmations and security verification remain human tasks.
+- Persistent delivery state, cursors, takeover and receipts; uncertain sends are not blindly replayed. Repair attempts are deduplicated by fault and diagnostic state.
+- Separate POST /v1/chat interface with required text and optional viewer/room identity, idle speech and playback feedback. Generated text is not treated as confirmed playback.
+- Opt-in proactive-contact prototype with familiar-contact selection, sleep/busy avoidance and limits of three decisions and two deliveries per day.
+
+### Distribution and deployment
+
+- Updated Chinese/English overview, diagrams, model examples, deployment and database architecture.
+- Only schema and initialization code is shipped. No database files, WAL/SHM, conversations, account bindings, relationship ledgers, vectors, tokens or runtime backups.
+- Host/path placeholders in deployment templates; WCB_MEDIA_ROOT selects private media. Text-only setup works without copying a private asset library.
+- The local administrator integration and other deployed projects are outside the publication.
+
+### Known limits
+
+- Proactive delivery authorization still has a known database-lock conflict; keep the prototype disabled for a stable deployment.
+- The proposed memory-decay, cross-day event alignment, cross-event summaries and retrieval read/write separation are not implemented in this snapshot.
+- Model IDs and reasoning settings depend on the selected endpoint.
+- Offline checks use isolated directories and synthetic inputs; real WeChat, live playback and conversational behavior require deployment acceptance.
+
+## V1.0.0 — 2026-11-06
+
+Initial public source release: official Linux WeChat intake and GUI sending, persona generation/review, evidence-linked memory, media, life state, manual takeover and deployment documentation.
+
+
+## Validation
+
+Compilation and empty-database initialization passed. TypeScript: 621/629 passed, with eight failures retained; script checks: 14/14; selected Python checks: 80/80. This is a source snapshot with known failures, not an all-green release. See [validation details](VALIDATION-1.1.0.md).

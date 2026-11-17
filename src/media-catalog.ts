@@ -4,7 +4,7 @@ import { DATA_DIR } from './constants.js';
 import { createHash } from 'node:crypto';
 import { createMediaState } from './media-state.js';
 
-export const MEDIA_ROOT = process.env.WCB_MEDIA_ROOT || '/mnt/D-2TB/.codex/阮阮素材';
+export const MEDIA_ROOT = process.env.WCB_MEDIA_ROOT || join(DATA_DIR, 'media-library');
 export interface CatalogCandidate {
   generated?: {model:string;at:number};
   asset_id: string; kind: 'image' | 'video'; file: string; title: string;

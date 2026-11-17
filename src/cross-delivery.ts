@@ -118,7 +118,7 @@ export async function deliverCrossConversation(plan:CrossDelivery,options:{sende
       clientId:'wcc-cross-'+hash([options.sourceJobId,plan.id,index]).slice(0,32)}))};
     writeFileSync(receipt,JSON.stringify(initial),{mode:0o600,flag:'wx'});
   }
-  const sender=options.sender.forConversation(plan.route.storageAccountId,plan.route.mention??null);
+  const sender=options.sender.forConversation(plan.route.storageAccountId,plan.route.mention??null,plan.route.context.kind==='group'?plan.route.context.actorId:undefined);
   return sender.inThread(options.threadId,()=>deliverAlbumReply({directory,images,videos,texts,sender,
     accountId:plan.route.storageAccountId,peerId:plan.route.peerId,jobId:options.sourceJobId+':'+plan.id,
     asset,dataDirectory:options.dataDirectory,toUserId:plan.route.peerId,contextToken:()=>plan.contextToken,

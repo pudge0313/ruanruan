@@ -38,7 +38,7 @@ test('foreground selection preserves background review settings and ignores work
   const workRoute = { kind: 'default' as const, reason: 'test', options: { model: 'gpt-6.1-sol', reasoningEffort: 'high' as const, serviceTier: 'default' as const } };
   assert.deepEqual(conversationOptions(workRoute, 'work'), workRoute.options);
   writeFileSync(join(root, 'providers', 'heartbeat.json'), JSON.stringify({ backend: 'api', apiModel: 'gpt-6.1-sol', codexModel: 'gpt-6-luna' }));
-  assert.deepEqual(lifeRuntime(root), { provider: 'api', model: 'gpt-6.1-sol', reasoningEffort: 'medium', serviceTier: 'default' });
+  assert.deepEqual(lifeRuntime(root), { provider: 'api', model: 'gpt-6.1-sol', reasoningEffort: 'low', serviceTier: 'default' });
 });
 
 test('runtime registration keeps credentials out of arguments and pins an in-flight foreground target', () => {
@@ -102,14 +102,16 @@ test('character-wide API keeps each role model and pins review, repair and memor
   const options: CodexRunOptions = { ...base, model: 'gpt-6-sol', reasoningEffort: 'low',
     reviewTarget: { model: 'gpt-6-sol', reasoningEffort: 'low', serviceTier: 'fast' },
     repairTarget: { model: 'gpt-6.1-sol', reasoningEffort: 'medium', serviceTier: 'fast' },
+    replyDecisionTarget: {provider:'openai',model:'gpt-5.6-luna',reasoningEffort:'none',serviceTier:'default'},
     personaContext: { version: 'ruanruan-core-v6', fingerprint: 'test-persona', files: [], bytes: 1 },
-    prompt: '36块打七五折是多少钱', turnContext: '正在算折扣',
+    prompt: '36块打七五折是多少钱', turnContext: '正在算折扣', characterFacts: '已知折后价为27块',
   };
   const pinned = withChatLlm(options);
   assert.equal(pinned.model, 'gpt-6-sol'); assert.equal(pinned.reasoningEffort, 'low');
   assert.equal(pinned.serviceTier, 'fast');
   assert.equal(pinned.reviewTarget?.modelProvider, 'wcb_openai');
   assert.equal(pinned.repairTarget?.model, 'gpt-6.1-sol');
+  assert.deepEqual(pinned.replyDecisionTarget,options.replyDecisionTarget);
   const consolidation = consolidationOptions({ messages: [], after: 0, through: 0 }, 'api-memory', { cwd: root });
   assert.equal(consolidation.modelProvider, 'wcb_openai'); assert.equal(consolidation.model, 'gpt-6-luna');
   assert.deepEqual(withChatLlm({ ...options, profile: 'work' }), { ...options, profile: 'work' });
@@ -119,7 +121,8 @@ test('character-wide API keeps each role model and pins review, repair and memor
   writeFileSync(configPath, JSON.stringify(config));
   const { reviewCharacterReply } = await import('../src/character-review.js');
   const calls: CodexRunOptions[] = [];
-  const replies = ['{"verdict":"revise","issues":["价格算错"]}', '27块', '{"verdict":"pass","issues":[]}'];
+  const replies = ['{"verdict":"revise","issues":["价格算错"],"conflicts":[{"quote":"28块","source":"/background","fact":"27块"}]}',
+    '27块', '{"verdict":"pass","issues":[]}'];
   const result = await reviewCharacterReply(pinned, { replyText: '28块', commands: [], fileChanges: [] },
     createMemoryStore('api-review'), async call => {
       calls.push(call);

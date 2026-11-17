@@ -1,6 +1,6 @@
 import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { readJob, writeStatus, jobDir, stopRequested, pendingInput, hasUnconsumedChatInput, type JobStatus } from './jobs.js';
+import { readJob, writeStatus, jobDir, stopRequested, pendingInput, hasUnconsumedChatInput, requestUiPreflight, clearUiPreflight, type JobStatus } from './jobs.js';
 import { createConversationStore } from './conversation.js';
 import { createMemoryStore, createWorkMemoryStore } from './memory.js';
 import { runConversationTurn } from './chat-retry.js';
@@ -68,7 +68,14 @@ try {
       onEvent: (event: any) => {
         appendFileSync(join(jobDir(id), 'events.jsonl'), JSON.stringify(event) + '\n', { mode: 0o600 });
         if (event.type === 'thread.started') { threadId = event.thread_id; report(); }
+        if (event.type === 'chat.generation' && event.phase === 'started') {
+          try { requestUiPreflight(job); }
+          catch (error) { logger.warn('Optional desktop preflight hint unavailable', {error: String(error)}); }
+        }
+        if (event.type === 'chat.reply_decision') progress(event.phase === 'started' ? '正在判断是否接话'
+          : event.phase === 'failed' ? '接话判断失败，保留消息' : event.shouldReply ? '准备生成回复' : '本轮继续旁听');
         if (event.type === 'chat.capacity_retry') progress('模型暂时繁忙，正在新会话接续当前消息');
+        if (event.type === 'chat.deadline') progress('本轮处理超时，正在取消并保留消息');
         if (event.type === 'chat.persona_review') progress(event.phase === 'repairing'
           ? '正在调整人物表达' : event.phase === 'approved' ? '人物表达检查完成' : '正在检查人物表达');
         if (['item.started', 'item.completed'].includes(event.type) && ['command_execution', 'file_change'].includes(event.item?.type)) executionStarted = true;
@@ -91,4 +98,7 @@ try {
   finishRoute(job.session, job.routing, undefined, true, controller.signal.aborted);
   writeStatus(id, { state: 'failed', phase: '任务失败', updatedAt: Date.now(), threadId, session: job.session, acceptedInputIds,
     result: { replyText: '', commands: [], fileChanges: [], error: String(error) } });
+} finally {
+  try { clearUiPreflight(id); }
+  catch (error) { logger.warn('Optional desktop preflight hint cleanup deferred', {error: String(error)}); }
 }

@@ -15,6 +15,7 @@ test('relay resumes live ephemeral threads across workers and preserves their ac
   writeFileSync(join(root, 'retired-threads', `${retired}.json`), JSON.stringify({ threadId: retired, retiredAt: Date.now() - 61000 }));
   const fake = `#!${process.execPath}
 const { createInterface } = require('node:readline');
+const { appendFileSync } = require('node:fs');
 const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
 const status = type => send({ method: 'thread/status/changed', params: { threadId: 'temporary', status: { type } } });
 let archived = false;
@@ -31,8 +32,15 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (p.threadId === 'temporary') send({ id: value.id, error: { message: 'no rollout found' } });
     else reply({ thread: { id: 'persistent', ephemeral: false }, resumedFromDisk: true });
   }
-  if (value.method === 'turn/start') { status('active'); reply({ turn: { id: 'turn' } }); }
+  if (value.method === 'turn/start') {
+    if (p.threadId === 'late') setTimeout(() => reply({ turn: { id: 'late-turn' } }), 50);
+    else {
+      status('active'); reply({ turn: { id: 'turn' } });
+      if (p.threadId === 'completed') send({method:'turn/completed',params:{threadId:p.threadId,turn:{id:'turn'}}});
+    }
+  }
   if (value.method === 'turn/interrupt') {
+    appendFileSync(${JSON.stringify(join(root,'interrupts.jsonl'))},JSON.stringify(p)+'\\n');
     if (p.turnId === 'close') send({ method: 'thread/closed', params: { threadId: 'temporary' } });
     else status('idle');
     reply({});
@@ -93,4 +101,27 @@ createInterface({ input: process.stdin }).on('line', line => {
   while (existsSync(join(root, 'retired-threads', `${retired}.json`)) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(existsSync(join(root, 'retired-threads', `${retired}.json`)), false, stderr);
   assert.equal(JSON.parse(readFileSync(join(root, 'thread-archives.jsonl'), 'utf8')).threadId, retired);
+  const interrupted=()=>readFileSync(join(root,'interrupts.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line));
+  async function waitForInterrupt(threadId:string) {
+    const end=Date.now()+2000;
+    while(!interrupted().some(value=>value.threadId===threadId)&&Date.now()<end) await new Promise(resolve=>setTimeout(resolve,10));
+    assert.ok(interrupted().some(value=>value.threadId===threadId));
+  }
+  const bounded=client();
+  await bounded('initialize',{clientInfo:{name:'wechat_codex_bounded'}});
+  await bounded('turn/start',{threadId:'bounded'});
+  sockets.at(-1)!.destroy();
+  await waitForInterrupt('bounded');
+  const late=client();
+  await late('initialize',{clientInfo:{name:'wechat_codex_bounded'}});
+  sockets.at(-1)!.end(JSON.stringify({id:999,method:'turn/start',params:{threadId:'late'}})+'\n');
+  await waitForInterrupt('late');
+  const completed=client();
+  await completed('initialize',{clientInfo:{name:'wechat_codex_bounded'}});
+  await completed('turn/start',{threadId:'completed'});sockets.at(-1)!.end();
+  const work=client();
+  await work('initialize',{clientInfo:{name:'wechat_codex'}});
+  await work('turn/start',{threadId:'work'});sockets.at(-1)!.end();
+  await new Promise(resolve=>setTimeout(resolve,50));
+  assert.equal(interrupted().some(value=>['work','completed'].includes(value.threadId)),false);
 });

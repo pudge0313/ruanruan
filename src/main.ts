@@ -1,3 +1,4 @@
+import { createProactiveRuntime } from './proactive-runtime.js';
 import { createGeneratedImageQueue, generateCharacterImage, imageGenerationConfig, type ImageTask } from './generated-images.js';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -5,6 +6,7 @@ import { join } from 'node:path';
 import { existsSync, mkdirSync, statSync, writeFileSync, readFileSync } from 'node:fs';
 
 import { createRoomStore, roomContextText, type RoomSnapshot } from './desktop/room-context.js';
+import {createSleepInbox,readSleepStatus} from './sleep-policy.js';
 import {createDesktopStore} from './desktop/store.js';
 import {viewRoomMedia} from './desktop/media-view.js';
 import { createIdentityStore } from './identity.js';
@@ -18,7 +20,7 @@ import { buildCodexPrompt, cleanupTempFiles, extractFirstSupportedMedia, extract
 import { createSessionStore, workSession, acceptThread, THREAD_FIELDS, type Session, type QueuedMedia } from './session.js';
 import { routeCommand, type CommandContext, type CommandResult } from './commands/router.js';
 import { createMemoryStore, createWorkMemoryStore } from './memory.js';
-import {retainDeliveryContext} from './thread-continuity.js';
+import {retainDeliveryContext,retainSupersededContext} from './thread-continuity.js';
 import { createJob, launchJob, readJob, inspectJob, sessionJobId, isTerminal, requestStop, stopRequested, offerInput, formatJobStatus, resumePrompt, atomicWrite, jobDir, type Job } from './jobs.js';
 import { loadConfig } from './config.js';
 import { logger } from './logger.js';
@@ -52,6 +54,7 @@ import { fishingMemoryPolicy } from './fishing.js';
 import { deploymentHeld } from './desktop/deployment-hold.js';
 import {deliverCrossConversation} from './cross-delivery.js';
 
+let proactiveBusy = () => false;
 const desktopDeployHeld = () => channelKind() === 'desktop' && deploymentHeld();
 
 interface QueuedCodexMessage {
@@ -167,6 +170,7 @@ async function runDaemon(): Promise<void> {
   if (imageConfig && base.entryRole !== 'control') {
     const images = createGeneratedImageQueue(); images.recover();
     const canSend = (task: ImageTask) => {
+      if(task.chatContext?.kind==='group'&&readSleepStatus().sleeping)return false;
       const r = runtimes.get(task.accountId);
       return !!r && r.session.chatMode !== 'assistant' && (r.session.modeRevision??0) === task.modeRevision
         && Date.now()-task.at < 10*60000;
@@ -179,7 +183,7 @@ async function runDaemon(): Promise<void> {
       deliver:async task=>{
         const {session,sender} = runtimes.get(task.accountId)!;
         const context=task.chatContext;
-        const destination=sender.forConversation?.(task.accountId,context?.kind==='group'?(context.participation==='direct'?{username:context.actorId,name:context.actorName}:null):undefined)??sender;
+        const destination=sender.forConversation?.(task.accountId,context?.kind==='group'?(context.participation==='direct'?{username:context.actorId,name:context.actorName}:null):undefined,context?.kind==='group'?context.actorId:undefined)??sender;
         const path=task.asset&&catalogFile(task.asset); if(!path) throw Error('Generated image file unavailable');
         const delivery=await destination.inThread(session.threadId,()=>deliverAlbumReply({directory:join(DATA_DIR,'generated-images',task.id),
           images:[path],texts:task.proposal.caption?[task.proposal.caption]:[],accountId:task.accountId,peerId:task.peerId,jobId:`generated:${task.id}`,
@@ -191,10 +195,16 @@ async function runDaemon(): Promise<void> {
       .catch(()=>logger.warn('Background image queue unavailable'));
     setInterval(drain,3000).unref(); drain();
   }
+  const proactive = base.transport==='desktop' && base.entryRole==='character'
+    ? createProactiveRuntime(base,()=>[...runtimes.values()],()=>[...runtimes.values()].some(r=>
+      r.session.state==='processing'||!!r.session.activeJobId||!!r.session.workJobId||!!r.session.backgroundJobId
+      ||!!queuedMessages.get(r.account.accountId)?.length)||indexRequests.size>0) : undefined;
+  proactiveBusy=()=>proactive?.busy??false;
   const callbacks: ChannelCallbacks = {
     onMessage: async msg => {
       if (!msg.from_user_id || (base.transport !== 'desktop' && !isAccountOwner(base.userId,msg.from_user_id))) return;
       if (base.transport === 'desktop' && !msg.chatContext && msg.from_user_id !== base.userId) return;
+      proactive?.onMessage(msg);
       const {session,sender} = runtime(msg.from_user_id,base.transport==='desktop'?msg.chatContext:undefined);
       const account=conversationAccount(base,msg.from_user_id,base.transport==='desktop'?msg.chatContext:undefined);
       if (msg.chatContext && base.transport==='desktop') session.chatContext = msg.chatContext;
@@ -211,6 +221,7 @@ async function runDaemon(): Promise<void> {
 
   const shutdown = (): void => {
     logger.info('Shutting down...');
+    proactive?.stop();
     monitor.stop();
     process.exit(0);
   };
@@ -242,13 +253,24 @@ export async function handleMessage(
   if (account.entryRole === 'character') session.queuePaused = false;
   const journal = createConversationStore(account.accountId, msg.from_user_id);
   const profile = entryProfile(account, session.chatMode === 'assistant' ? 'work' : 'companion');
-  const userText = extractTextFromItems(msg.item_list);
+  let userText = extractTextFromItems(msg.item_list);
   const isSlashCommand = userText.trim().startsWith('/');
   const commandsAllowed = entryAllowsCommands(account);
   const command = commandsAllowed ? controlCommand(userText, profile === 'work') : undefined;
   const approvalReply = commandsAllowed ? createApprovalStore().resolveReply(account.accountId, msg.from_user_id, userText) : undefined;
   const messageId = journal.record('in', msg, msg.create_time_ms || Date.now(), undefined,
     isSlashCommand || command || approvalReply ? 'control' : profile);
+  let inputIds=[messageId];
+  if(account.transport==='desktop'&&profile==='companion') {
+    const sleep=readSleepStatus();
+    if(msg.chatContext?.kind==='group') {
+      if(sleep.sleeping||(msg.create_time_ms??Date.now())<sleep.groupsSince)return;
+    } else if(sleep.sleeping) {
+      inputIds=createSleepInbox().accept(account.accountId,msg.from_user_id,messageId,msg.create_time_ms||Date.now());
+      if(!inputIds.length)return;
+      userText=journal.byIds(inputIds).map(row=>row.text).filter(Boolean).join('\n');
+    }
+  }
   if(msg.chatContext?.kind==='group' && account.transport==='desktop') {
     // Passive rooms also need a durable peer so their memory cursor resumes
     // after restart, even when the character has never chosen to speak there.
@@ -261,7 +283,7 @@ export async function handleMessage(
     const event=msg.roomEventId?rooms.event(msg.chatContext.conversationId,msg.roomEventId):undefined;
     if(msg.contextOnly||!event){scheduleMemory(account,session,sessionStore,config);return;}
     if(session.activeJobId&&msg.scheduledRoomCheck)return;
-    const participation=rooms.consider(event,!!msg.addressed,Date.now(),msg.scheduledRoomCheck);
+    const participation=rooms.consider(event,!!msg.addressed,Date.now(),msg.scheduledRoomCheck,true);
     if(!participation){scheduleMemory(account,session,sessionStore,config);return;}
     msg.chatContext={...msg.chatContext,participation};
     session.chatContext=msg.chatContext;
@@ -382,7 +404,7 @@ export async function handleMessage(
         catch { logger.warn('Could not send compaction busy notice; preserving incoming message'); }
       }
     }
-    enqueueChatMessage(queuedMessages, account.accountId, { userText, media, fromUserId, contextToken, messageIds: [messageId], profileHint: profile, chatContext:msg.chatContext });
+    enqueueChatMessage(queuedMessages, account.accountId, { userText, media, fromUserId, contextToken, messageIds: inputIds, profileHint: profile, chatContext:msg.chatContext });
     saveQueue();
     drainQueue(account, session, sessionStore, sender, config);
     return;
@@ -475,7 +497,7 @@ async function sendToCodex(
   const currentChat=chatContext??session.chatContext;
   if(account.person&&currentChat)account={...account,person:{...account.person,actorId:currentChat.actorId,audience:currentChat.kind==='group'?currentChat.conversationId:'private'}};
   sender=sender.forConversation?.(account.accountId,currentChat?.kind==='group'
-    ? currentChat.participation==='direct'?{username:currentChat.actorId,name:currentChat.actorName}:null : undefined)??sender;
+    ? currentChat.participation==='direct'?{username:currentChat.actorId,name:currentChat.actorName}:null : undefined,currentChat?.kind==='group'?currentChat.actorId:undefined)??sender;
   session.pendingRequest = { userText, media, fromUserId, contextToken, messageIds,chatContext:currentChat };
   session.state = 'processing';
   sessionStore.save(account.accountId, session);
@@ -638,6 +660,10 @@ function drainQueue(
   if (session.queuePaused) return false;
   const queue = queuedMessages.get(account.accountId);
   if(!queue?.length)return false;
+  if(account.transport==='desktop'&&readSleepStatus().sleeping) {
+    for(let i=queue.length-1;i>=0;i--)if(queue[i].profileHint!=='work'&&queue[i].chatContext?.kind==='group')queue.splice(i,1);
+    saveQueue();if(!queue.length)return false;
+  }
   if (desktopDeployHeld()) {
     queuedDrains.set(account.accountId, setTimeout(() => drainQueue(account, session, store, sender, config), 500));
     return true;
@@ -679,11 +705,13 @@ function scheduleIdleCompaction(
 ) {
   cancelIdleCompaction(account.accountId);
   if (account.entryRole === 'control') return;
+  if(account.transport==='desktop'&&readSleepStatus().sleeping)return;
   const runtime = process.env.WCB_CODEX_RUNTIME_SOCKET;
   if (!runtime || !idleCompactionDue(session) || queuedMessages.get(account.accountId)?.length) return;
   idleCompactions.set(account.accountId, setTimeout(() => {
     idleCompactions.delete(account.accountId);
-    if (desktopDeployHeld() || !idleCompactionDue(session) || queuedMessages.get(account.accountId)?.length) return;
+    if(account.transport==='desktop'&&readSleepStatus().sleeping)return;
+    if ((desktopDeployHeld() || proactiveBusy()) || !idleCompactionDue(session) || queuedMessages.get(account.accountId)?.length) return;
     const previous = session.lastJobId ? readJob(session.lastJobId).options : undefined;
     const chatOptions = previous?.profile === 'companion' ? previous : undefined;
     const characterThread = !!chatOptions || (session.companionVersion ?? 0) >= 4;
@@ -718,7 +746,7 @@ function scheduleIndex(account: ChannelAccount, session: Session) {
   indexTimers.set(account.accountId, setTimeout(async () => {
     try {
       const config = embeddingConfig(), peer = session.jobFromUserId ?? account.userId;
-      if (desktopDeployHeld() || !config || !peer || loadPersonaSnapshot(true)?.version !== 'ruanruan-core-v6'
+      if ((desktopDeployHeld() || proactiveBusy()) || !config || !peer || loadPersonaSnapshot(true)?.version !== 'ruanruan-core-v6'
         || session.activeJobId || session.workJobId || session.state === 'processing'
         || queuedMessages.get(account.accountId)?.length) return;
       const controller = new AbortController(); indexRequests.set(account.accountId, controller);
@@ -733,10 +761,12 @@ function scheduleIndex(account: ChannelAccount, session: Session) {
 function scheduleMemory(account: ChannelAccount, session: Session, store: ReturnType<typeof createSessionStore>, config: ReturnType<typeof loadConfig>, delay = CONSOLIDATION_IDLE_MS) {
   clearTimeout(idleMemories.get(account.accountId));
   if (account.entryRole === 'control') return;
+  if(account.transport==='desktop'&&readSleepStatus().sleeping)return;
   if (!process.env.WCB_CODEX_RUNTIME_SOCKET || (account.entryRole!=='character'&&![5, 6].includes(session.companionVersion ?? 0))) return;
   idleMemories.set(account.accountId, setTimeout(() => {
     idleMemories.delete(account.accountId);
-    if (desktopDeployHeld() || session.activeJobId || session.workJobId || session.backgroundJobId || session.queuePaused || queuedMessages.get(account.accountId)?.length) return;
+    if(account.transport==='desktop'&&readSleepStatus().sleeping)return;
+    if ((desktopDeployHeld() || proactiveBusy()) || session.activeJobId || session.workJobId || session.backgroundJobId || session.queuePaused || queuedMessages.get(account.accountId)?.length) return;
     const peer = session.jobFromUserId ?? account.userId;
     if (!peer) return;
     const remaining = (createMemoryStore(account.accountId,undefined,account.person).continuity.meta().attempted ?? 0) + CONSOLIDATION_INTERVAL_MS - Date.now();
@@ -805,7 +835,7 @@ export async function watchJob(
     const job = readJob(id);
     if(job.options?.conversation?.person)account={...account,person:job.options.conversation.person};
     const context=job.session.chatContext;
-    sender=sender.forConversation?.(account.accountId,context?.kind==='group'?(context.participation==='direct'?{username:context.actorId,name:context.actorName}:null):undefined)??sender;
+    sender=sender.forConversation?.(account.accountId,context?.kind==='group'?(context.participation==='direct'?{username:context.actorId,name:context.actorName}:null):undefined,context?.kind==='group'?context.actorId:undefined)??sender;
     while (true) {
       const s = inspectJob(id);
       if (s.acceptedInputIds?.length) {
@@ -837,7 +867,7 @@ export async function watchJob(
           // New messages may continue; the failed request is never replayed.
           if (!modeChanged) session.queuePaused ||= job.options?.profile !== 'companion' || s.state === 'stopped';
           if (job.options?.profile === 'work') (session.workContext ??= {}).rotateBeforeNext = true;
-          else session.rotateBeforeNext = true;
+          else if (!s.result?.generationSkipped) session.rotateBeforeNext = true;
           if (session.routingTask) session.routingTask = { ...session.routingTask, state: s.state === 'stopped' ? 'cancelled' : 'failed', updatedAt: Date.now() };
         }
         // Persist results before attempting delivery. A failed send leaves activeJobId for /resume.
@@ -855,7 +885,8 @@ export async function watchJob(
           if (requeueSupersededBatch(queue, original, accepted)) {
             queuedMessages.set(account.accountId, queue); saveQueue();
           }
-          session.rotateBeforeNext = true; session.lastJobId = id;
+          if(!retainSupersededContext(session,s.result))session.rotateBeforeNext = true;
+          session.lastJobId = id;
           if (session.activeJobId === id) session.activeJobId = undefined;
           session.state = 'idle'; store.save(account.accountId, session);
           await typing?.stop(); typing = undefined;
@@ -868,7 +899,7 @@ export async function watchJob(
           session.lastJobId=id;if(session.activeJobId===id)session.activeJobId=undefined;
           session.state='idle';store.save(account.accountId,session);
           logger.warn('Character reply retained without delivery',{id,error:blocked,review:s.result?.characterReview});
-          if(s.state!=='stopped')void retainRuntimeFailure(s.result?.characterReview?.failureReason??blocked,id)
+          if(s.state!=='stopped' && s.result?.replyDecision?.status !== 'failed')void retainRuntimeFailure(s.result?.characterReview?.failureReason??blocked,id)
             .catch(error=>logger.warn('Could not retain character delivery failure',{id,error:String(error)}));
           await typing?.stop();typing=undefined;
           drainQueue(account,session,store,sender,config);return;
@@ -893,6 +924,7 @@ export async function watchJob(
         }
         const reply = planChatReply(attachments.text, allowBurst);
         const shouldContinue = () => (job.session.modeRevision ?? 0) === (session.modeRevision ?? 0)
+          && !(account.transport==='desktop'&&job.session.chatContext?.kind==='group'&&readSleepStatus().sleeping)
           && (job.options?.profile !== 'companion' || !queuedMessages.get(account.accountId)?.some(row=>
             sameChatActor(row,{fromUserId:job.fromUserId,chatContext:job.session.chatContext})));
         const journal = createConversationStore(account.accountId, session.jobFromUserId ?? job.fromUserId);

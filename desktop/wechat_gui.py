@@ -26,6 +26,26 @@ COMPOSE_TOP = int(os.environ.get('WCB_DESKTOP_COMPOSE_TOP', '536'))
 EXCHANGE = DATA / 'exchange'
 SCREENSHOT = EXCHANGE / 'desktop.png'
 BASE = ['docker', 'exec', '-u', 'abc', '-e', 'DISPLAY=:1', CONTAINER]
+NATIVE_WECHAT_WINDOWS = '''rr_windows="$(xdotool search --onlyvisible --name '^(微信|Weixin|WeChat)$')" || exit "$?"
+for rr_window in $rr_windows; do
+    rr_class="$(xprop -id "$rr_window" WM_CLASS)" || exit "$?"
+    case "$rr_class" in
+        'WM_CLASS(STRING) = "wechat", "wechat"') printf '%s\\n' "$rr_window" ;;
+    esac
+done'''
+NATIVE_WECHAT_WINDOW_STATES = '''rr_windows="$(xdotool search --name '^(微信|Weixin|WeChat)$')" || exit "$?"
+for rr_window in $rr_windows; do
+    rr_class="$(xprop -id "$rr_window" WM_CLASS)" || exit "$?"
+    case "$rr_class" in
+        'WM_CLASS(STRING) = "wechat", "wechat"')
+            rr_state="$(xprop -id "$rr_window" WM_STATE)" || exit "$?"
+            case "$rr_state" in
+                *'window state: Iconic'*) printf '%s Iconic\\n' "$rr_window" ;;
+                *'window state: Normal'*) printf '%s Normal\\n' "$rr_window" ;;
+                *) printf '%s Unknown\\n' "$rr_window" ;;
+            esac ;;
+    esac
+done'''
 PROJECT = Path(__file__).resolve().parent.parent
 BRIDGE_CLI = PROJECT / 'dist-desktop/src/desktop/cli.js'
 BRIDGE_CONFIG = Path(os.environ.get('WCB_DESKTOP_CONFIG', str(DATA / 'bridge.json')))
@@ -36,12 +56,33 @@ BRIDGE_ACTIONS = {
 }
 
 
+class DesktopCommandError(RuntimeError):
+    def __init__(self,returncode,stderr):
+        self.returncode=returncode;self.stderr=stderr
+        super().__init__(stderr or f'Desktop command failed with exit code {returncode}')
+
+
 def run(command, data=None, timeout=20):
     result = subprocess.run(command, input=data, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, timeout=timeout)
     if result.returncode:
-        raise RuntimeError(result.stderr.decode('utf-8', 'replace')[-1200:])
+        raise DesktopCommandError(result.returncode,result.stderr.decode('utf-8','replace')[-1200:])
     return result.stdout
+
+
+def native_window_states(execute=None):
+    execute=execute or run
+    try:raw=execute(BASE+['sh','-c',NATIVE_WECHAT_WINDOW_STATES]).decode()
+    except DesktopCommandError as error:
+        if error.returncode==1 and not error.stderr:return []
+        raise
+    states=[]
+    for line in raw.splitlines():
+        parts=line.split()
+        if len(parts)!=2 or not parts[0].isdigit() or parts[1] not in ('Normal','Iconic','Unknown'):
+            raise RuntimeError('Invalid native WeChat window state')
+        states.append((parts[0],parts[1]))
+    return states
 
 
 def screenshot():
@@ -175,11 +216,96 @@ def control(action, args):
             raw = run(BASE + ['xdotool', 'search', '--onlyvisible', '--name', '.']).decode().splitlines()
             return {'windows': [{'id': window, 'title': run(BASE + ['xdotool', 'getwindowname', window]).decode().strip()}
                                 for window in raw]}
+        if action == 'restore_window':
+            states=native_window_states()
+            if len(states)!=1:raise RuntimeError('WeChat main window is missing or ambiguous')
+            window,state=states[0]
+            if state=='Normal':return {'restored':False}
+            if state!='Iconic':raise RuntimeError('WeChat window is not a confirmed minimized window')
+            run(BASE+['xdotool','windowmap','--sync',window],timeout=5)
+            run(BASE+['xdotool','windowactivate','--sync',window],timeout=5)
+            if native_window_states()!=[(window,'Normal')]:raise RuntimeError('WeChat window did not restore')
+            return {'restored':True}
+        if action == 'fit_window':
+            # Internal idle recovery, after full safety inspection and before
+            # claiming a delivery. Native identity and UI authorization remain
+            # required; no click, paste, send, login or model call is involved.
+            if args.get('leaseId'):raise RuntimeError('Restore window layout before claiming a delivery')
+            ids=run(BASE+['sh','-c',NATIVE_WECHAT_WINDOWS]).decode().split()
+            if len(ids)!=1:raise RuntimeError('WeChat main window is missing or ambiguous')
+            width,height=map(int,run(BASE+['xdotool','getdisplaygeometry']).decode().split())
+            if width<800 or height<600:raise RuntimeError('Desktop resolution is too small for the calibrated layout')
+            run(BASE+['xdotool','windowsize','--sync',ids[0],str(min(880,width)),str(min(640,height))])
+            run(BASE+['xdotool','windowmove','--sync',ids[0],'0','0'])
+            return {'restored':True}
         if action == 'read_clipboard':
             raw = run(BASE + ['xclip', '-selection', 'clipboard', '-out'])
             if len(raw) > 80000:
                 raise ValueError('Clipboard text is too long')
             return {'text': raw.decode('utf-8', 'replace')}
+        if action == 'sequence':
+            # Internal sender batches only: one UI lock, authorization and
+            # container invocation for adjacent steps, never a Send key.
+            if not args.get('leaseId'):
+                raise ValueError('Desktop sequences require a delivery lease')
+            if not OPERATOR_MODE:
+                delivery = bridge_call('active-delivery', {'leaseId': args['leaseId']})['delivery']
+            steps = args.get('steps')
+            if not isinstance(steps, list) or not 1 <= len(steps) <= 8:
+                raise ValueError('Invalid desktop sequence')
+            allowed_text = (delivery.get('text'), delivery.get('uiLabel'), (delivery.get('mention') or {}).get('name'))
+            mention = args.get('mention')
+            if mention is not None and (not isinstance(mention, dict) or not delivery.get('mention')
+                    or mention.get('username') != delivery['mention'].get('username')
+                    or not isinstance(mention.get('name'), str) or not mention['name'].strip()):
+                raise ValueError('Mention filter must retain the active member identity')
+            for index, step in enumerate(steps):
+                if not isinstance(step, dict) or step.get('action') not in ('click', 'key', 'paste_text', 'screenshot'):
+                    raise ValueError('Invalid desktop sequence step')
+                if not isinstance(step.get('wait', .08), (int, float)) or not 0 <= step.get('wait', .08) <= 1:
+                    raise ValueError('Invalid desktop sequence wait')
+                if step['action'] == 'click' and any(type(step.get(k)) is not int or not 0 <= step[k] < 16384 for k in ('x', 'y')):
+                    raise ValueError('Invalid desktop sequence coordinates')
+                if step['action'] == 'key' and step.get('key') not in ('at', 'ctrl+a', 'ctrl+End'):
+                    raise ValueError('Invalid desktop sequence key')
+                if step['action'] == 'paste_text':
+                    # prepare() can refresh a nickname after the lease was
+                    # issued. That name is only a picker filter after @; the
+                    # selected native member and final draft are still checked.
+                    member_filter = mention and step.get('text') == mention['name'] and index > 0 and steps[index-1].get('action') == 'key' and steps[index-1].get('key') == 'at'
+                    if not isinstance(step.get('text'), str) or len(step['text']) > 20000 or step['text'] not in allowed_text and not member_filter:
+                        raise ValueError('Only active delivery content may be pasted')
+                if step['action'] == 'screenshot' and (not isinstance(step.get('name'), str) or not re.fullmatch(r'(?:desktop|mention-before-[A-Za-z0-9-]+)\.png', step['name'])):
+                    raise ValueError('Invalid desktop sequence screenshot')
+            code = '''import json,subprocess,sys,time
+request=json.load(sys.stdin);result={'screenshotMs':0}
+def check():
+ if time.time()*1000>=request['leaseUntil']:raise RuntimeError('Desktop lease expired during sequence')
+def command(*values):
+ check();subprocess.run(['xdotool',*values],check=True,timeout=5)
+for step in request['steps']:
+ check();action=step['action']
+ if action=='click':command('mousemove','--sync',str(step['x']),str(step['y']),'click','1')
+ elif action=='key':command('key','--clearmodifiers',step['key'])
+ elif action=='paste_text':
+  owner=subprocess.Popen(['xclip','-selection','clipboard','-in','-quiet'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+  try:
+   owner.stdin.write(step['text'].encode());owner.stdin.close();time.sleep(.15)
+   command('key','--clearmodifiers','ctrl+v');time.sleep(.25)
+  finally:
+   if owner.poll() is None:owner.terminate()
+   owner.wait(timeout=3)
+ else:
+  from PIL import ImageGrab
+  started=time.monotonic();ImageGrab.grab(xdisplay=':1').save('/exchange/'+step['name'])
+  result['screenshotMs']+=round((time.monotonic()-started)*1000)
+ time.sleep(step.get('wait',.08))
+print(json.dumps(result))
+'''
+            result = run(['docker', 'exec', '-i', '-u', 'abc', '-e', 'DISPLAY=:1', CONTAINER,
+                          '/lsiopy/bin/python3', '-c', code],
+                         json.dumps({'steps': steps, 'leaseUntil': delivery['leaseUntil']}).encode())
+            return json.loads(result)
         if action in ('read_composer', 'clear_composer', 'append_composer'):
             # Keep clipboard ownership, key sequencing and verification in one
             # container invocation instead of starting docker exec per key.

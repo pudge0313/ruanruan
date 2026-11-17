@@ -20,6 +20,7 @@ export interface RoomEvent {
 }
 export const ROOM_STANDBY_MS = 30 * 60_000;
 export const ROOM_ACTIVE_MS = 5 * 60_000;
+export const ROOM_AMBIENT_BATCH_MS = 15_000;
 export type RoomSnapshot = ReturnType<ReturnType<typeof createRoomStore>['snapshot']>;
 export function roomContextText(snapshot: RoomSnapshot) {
   return '【群内公开语境】\n'+JSON.stringify(snapshot)
@@ -39,37 +40,42 @@ export function createRoomStore(directory:string,person?:(actorId:string,roomId:
       return fn(db);
     } finally {db.close();}
   }
-  function record(event:RoomEvent) {
+  function record(event:RoomEvent, participantId?:string) {
     if (!event.id || !event.roomId.endsWith('@chatroom') || !event.actorId || !Number.isFinite(event.at)) throw Error('Invalid public room event');
     use(db=>{
       const old=db.prepare('SELECT value FROM events WHERE id=? AND room=?').get(event.id,event.roomId);
-      if(old) {
-        const previous=JSON.parse(String(old.value)) as RoomEvent;
+      const previous=old?JSON.parse(String(old.value)) as RoomEvent:undefined;
+      const confirmedAfterImport=event.self&&event.baseline===false&&previous?.baseline===true;
+      if(previous) {
         const updated={...previous,...(event.media?{media:event.media}:{}),...(event.replyTo?{replyTo:event.replyTo}:{}),
-          ...(event.mentions?{mentions:event.mentions}:{})};
+          ...(event.mentions?{mentions:event.mentions}:{}),...(confirmedAfterImport?{baseline:false}:{})};
         if(JSON.stringify(updated)!==JSON.stringify(previous)) {
           db.prepare('UPDATE events SET value=? WHERE id=?').run(JSON.stringify(updated),event.id);
           db.prepare('DELETE FROM context_seen WHERE event=?').run(event.id);
         }
       } else db.prepare('INSERT INTO events VALUES(?,?,?,?)').run(event.id,event.roomId,event.at,JSON.stringify(event));
       if(event.self) db.prepare(`INSERT INTO participation(room,spoke_at) VALUES(?,?) ON CONFLICT(room) DO UPDATE SET spoke_at=MAX(spoke_at,excluded.spoke_at)`).run(event.roomId,event.at);
-      if(event.self&&!event.baseline&&!old) {
+      if(event.self&&!event.baseline&&(!old||confirmedAfterImport)) {
         const row=db.prepare('SELECT value FROM attention WHERE room=?').get(event.roomId);
-        if(row) {
-          const state=JSON.parse(String(row.value)) as Attention;
-          // A voluntary reply also allows its addressee to continue without another @.
-          if(state.lastActor) {
-            state.activeUntil=Math.max(state.activeUntil,event.at+ROOM_ACTIVE_MS);
-            if(!state.actors.includes(state.lastActor))state.actors.push(state.lastActor);
-          }
-          db.prepare('UPDATE attention SET value=? WHERE room=?').run(JSON.stringify(state),event.roomId);
-        }
+        const state:Attention=row?JSON.parse(String(row.value)):{activeUntil:0,actors:[],nextCheck:event.at+ROOM_STANDBY_MS};
+        if(state.activeUntil<=event.at)state.actors=[];
+        // The delivery receipt confirms that Ruanruan has joined this room's
+        // conversation. Another speaker may be its actual addressee.
+        state.replyActive=true;
+        state.activeUntil=Math.max(state.activeUntil,event.at+ROOM_ACTIVE_MS);
+        const participants=participantId?[participantId]:event.mentions?.length?event.mentions:state.lastActor?[state.lastActor]:[];
+        for(const actor of participants)if(actor!==event.actorId&&!state.actors.includes(actor))state.actors.push(actor);
+        // Intake can read the next message before the sender observes this
+        // receipt. Reuse the existing scheduler to hand that message over once.
+        const pending=state.pending?db.prepare('SELECT at FROM events WHERE room=? AND id=?').get(event.roomId,state.pending):undefined;
+        if(pending&&Number(pending.at)>=event.at) {state.resumePending=true;state.nextCheck=Math.min(state.nextCheck,event.at);}
+        db.prepare('INSERT OR REPLACE INTO attention VALUES(?,?)').run(event.roomId,JSON.stringify(state));
       }
     });
   }
   const recent=(roomId:string,limit=32):RoomEvent[]=>use(db=>db.prepare('SELECT value FROM events WHERE room=? ORDER BY at DESC,rowid DESC LIMIT ?').all(roomId,limit).reverse().map(r=>JSON.parse(String(r.value))));
-  interface Attention { activeUntil:number; actors:string[]; nextCheck:number; pending?:string; lastActor?:string; lastConsidered?:string }
-  function consider(event:RoomEvent,addressed:boolean,now=Date.now(),scheduled=false):'direct'|'ambient'|undefined {
+  interface Attention { activeUntil:number; actors:string[]; nextCheck:number; replyActive?:boolean; resumePending?:boolean; pending?:string; lastActor?:string; lastConsidered?:string; ambientDue?:number }
+  function consider(event:RoomEvent,addressed:boolean,now=Date.now(),scheduled=false,batchAmbient=false):'direct'|'ambient'|undefined {
     if(event.self||event.baseline||/^\s*\//u.test(event.text))return;
     if(!filterRoomMessagesForMemoryReset(event.roomId,[event],resetDirectory).length) {
       // A reset also applies to delayed imports; never replay old @ requests.
@@ -77,10 +83,10 @@ export function createRoomStore(directory:string,person?:(actorId:string,roomId:
         const row=db.prepare('SELECT value FROM attention WHERE room=?').get(event.roomId);
         if(!row)return;
         const state=JSON.parse(String(row.value)) as Attention;
-        if(state.pending===event.id) {delete state.pending;state.nextCheck=now+ROOM_STANDBY_MS;}
+        if(state.pending===event.id) {delete state.pending;delete state.resumePending;delete state.ambientDue;state.nextCheck=now+ROOM_STANDBY_MS;}
         state.actors=state.actors.filter(actor=>actor!==event.actorId);
         if(state.lastActor===event.actorId)delete state.lastActor;
-        if(!state.actors.length)state.activeUntil=0;
+        if(!state.actors.length) {state.activeUntil=0;state.replyActive=false;}
         db.prepare('UPDATE attention SET value=? WHERE room=?').run(JSON.stringify(state),event.roomId);
       });
       return;
@@ -88,33 +94,50 @@ export function createRoomStore(directory:string,person?:(actorId:string,roomId:
     return use(db=>{
       const row=db.prepare('SELECT value FROM attention WHERE room=?').get(event.roomId);
       const state:Attention=row?JSON.parse(String(row.value)):{activeUntil:0,actors:[],nextCheck:now+ROOM_STANDBY_MS};
-      if(state.activeUntil<=now)state.actors=[];
-      let choice:'direct'|'ambient'|undefined;
+      if(state.activeUntil<=now) {state.actors=[];state.replyActive=false;}
+      let choice:'direct'|'ambient'|undefined,queuedAmbient=false;
       if(scheduled) {
-        if(state.pending!==event.id||state.nextCheck>now||state.activeUntil>now)return;
+        if(state.pending!==event.id||state.nextCheck>now||state.activeUntil>now&&!state.resumePending&&!state.ambientDue)return;
         choice='ambient';
       } else if(addressed) {
         choice='direct';
         if(!state.actors.includes(event.actorId))state.actors.push(event.actorId);
         state.activeUntil=now+ROOM_ACTIVE_MS;
-      } else if(state.activeUntil>now&&state.actors.includes(event.actorId)) {
+      } else if(state.activeUntil>now&&(state.actors.includes(event.actorId)||state.replyActive)) {
         // Mentions and quotes remain in the public context for the model to
         // interpret; their targets may be the subject of a request to Ruanruan.
-        choice='ambient';state.activeUntil=now+ROOM_ACTIVE_MS;
+        choice=batchAmbient?undefined:'ambient';
+        if(batchAmbient) {
+          // One model decision for a room's accumulated public chatter. Keep a
+          // fixed deadline so constant arrivals cannot postpone it forever.
+          state.ambientDue??=now+ROOM_AMBIENT_BATCH_MS;
+          state.nextCheck=Math.min(state.nextCheck,state.ambientDue);
+          queuedAmbient=true;
+        }
+        // Existing participants continue the conversation. A newcomer gets a
+        // model decision too, but cannot extend it merely by chatting nearby.
+        if(state.actors.includes(event.actorId))state.activeUntil=now+ROOM_ACTIVE_MS;
       }
       if(state.lastConsidered===event.id)return;
       if(choice) {
-        state.pending=undefined;state.nextCheck=now+ROOM_STANDBY_MS;
+        state.pending=undefined;delete state.resumePending;delete state.ambientDue;state.nextCheck=now+ROOM_STANDBY_MS;
         state.lastActor=event.actorId;state.lastConsidered=event.id;
-      } else state.pending=event.id;
+      } else if(!state.ambientDue||queuedAmbient)state.pending=event.id;
       db.prepare('INSERT OR REPLACE INTO attention VALUES(?,?)').run(event.roomId,JSON.stringify(state));
       return choice;
     });
   }
-  function due(now=Date.now()) {
+  function suspend() {use(db=>db.exec('DELETE FROM attention'));}
+  function due(now=Date.now(),notBefore=0) {
     return use(db=>db.prepare('SELECT room,value FROM attention').all().flatMap(row=>{
       const state=JSON.parse(String(row.value)) as Attention;
-      return state.pending&&state.nextCheck<=now&&state.activeUntil<=now?[{roomId:String(row.room),eventId:state.pending}]:[];
+      if(state.pending&&notBefore) {
+        const event=db.prepare('SELECT at FROM events WHERE id=?').get(state.pending);
+        if(!event||Number(event.at)<notBefore) {
+          db.prepare('DELETE FROM attention WHERE room=?').run(row.room);return [];
+        }
+      }
+      return state.pending&&state.nextCheck<=now&&(state.activeUntil<=now||state.resumePending||state.ambientDue)?[{roomId:String(row.room),eventId:state.pending}]:[];
     }));
   }
   function format(roomId:string,rows:RoomEvent[],focus?:{actorId:string;actorName:string;participation?:string},hasEarlier=false) {
@@ -210,5 +233,5 @@ export function createRoomStore(directory:string,person?:(actorId:string,roomId:
     const limit=Math.min(8,Math.max(1,options.limit??6));
     return format(roomId,rows.filter((_,i)=>selected.has(i)).slice(-limit),undefined,selected.size<rows.length);
   }
-  return {record,recent,consider,due,snapshot,event,unseen,markSeen,history,participationEvidence,publicWindow};
+  return {record,recent,consider,due,suspend,snapshot,event,unseen,markSeen,history,participationEvidence,publicWindow};
 }

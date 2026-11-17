@@ -21,7 +21,7 @@ import uuid
 
 FORMAT='ruanruan-state-backup-v1'
 STORE_MARKER='.ruanruan-backup-store.json'
-DEFAULT_DESTINATION=Path('/mnt/D-2TB/.codex/阮阮素材/私有备份/阮阮运行状态')
+DEFAULT_DESTINATION=Path.home()/'.local/share/ruanruan-backups'
 DEFAULT_EXTENSION=Path(__file__).resolve().parents[1]/'node_modules/sqlite-vec-linux-x64/vec0.so'
 PERSONA_ROOT=Path(__file__).resolve().parents[1]/'personas/ruanruan'
 SECRET_KEYS={'apikey','apitoken','bottoken','contexttoken','jobcontexttoken','accesstoken',
@@ -163,7 +163,7 @@ def inventory(desktop,control=None):
         for source in files:
             if not source.is_file():continue
             real=source.resolve()
-            persona=source in persona_sources and real==PERSONA_ROOT/source.name
+            persona=source in persona_sources and real==(PERSONA_ROOT/source.name).resolve()
             if not persona and not any(real.is_relative_to(parent) for parent in allowed):
                 raise ValueError('State link resolves outside the selected runtime roots')
             name=source.name

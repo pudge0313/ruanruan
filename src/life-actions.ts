@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { outdoorWeatherReason, type LifeWeather } from './life-weather.js';
 
 type Place = 'home' | 'shop' | 'outside';
 interface Action {
@@ -17,6 +18,7 @@ export const LIFE_ACTIONS: Record<string, Action> = {
   shopping: { place: 'home', minutes: 15, energy: -2, discretionary: true, purchase: true, text: '挑选需要的小东西', outcome: '挑选并买了需要的小东西' },
   outing: { place: 'home', destination: 'outside', minutes: 40, energy: -6, discretionary: true, purchase: true, text: '出门逛一会儿', outcome: '出门逛了一会儿' },
   walk: { place: 'home', destination: 'outside', minutes: 30, energy: -5, discretionary: true, text: '附近散步或看看橱窗，来回路程包含在时长内，不消费', outcome: '在附近走了走' },
+  excursion: {place:'home',destination:'outside',minutes:90,energy:-10,discretionary:true,text:'在城内去公园或湖边逛一趟，往返计入时长；有消费时另选outing并列预算',outcome:'按自己的打算在城内逛了一趟'},
   budget: { place: 'home', minutes: 25, energy: -8, discretionary: true, text: '整理小店开支中的一个具体问题', outcome: '把租金、进货和日常开销分开列了出来，还没有得出确定预算' },
   shop_moment: { place: 'shop', minutes: 5, energy: -1, withinRoutine: true, text: '店里手边的一件小事', outcome: '接着处理了店里的小事' },
   shop_break: { place: 'shop', minutes: 5, energy: 2, withinRoutine: true, text: '上班空当短暂歇口气', outcome: '在店里歇了一会儿' },
@@ -29,13 +31,14 @@ export interface LifeExperience {
   activity: string; summary: string; feeling: string; moodDelta: number;
   participants: ('self' | 'roommate' | 'coworker' | 'customer')[];
   goalId?: string; step?: string; learning?: string; shareThought?: string;
+  followUp?: { id?: string; topic: string; next?: string; status: 'open' | 'closed' };
 }
 export interface LifeProposal {
   action: string | null; reason: string; detail?: LifeExperience;
   purchase?: { amount: number; description: string }; nextInMinutes: number;
 }
 const short = (value: unknown, size: number) => typeof value === 'string' && !!value.trim() && value.length <= size;
-export function parseLifeProposal(raw: string, requireDetail: boolean, goalIds: string[]): LifeProposal {
+export function parseLifeProposal(raw: string, requireDetail: boolean, goalIds: string[], threadIds: string[] = []): LifeProposal {
   const p = JSON.parse(raw.trim().replace(/^```(?:json)?\s*/u, '').replace(/\s*```$/u, ''));
   if (!p || (p.action !== null && !Object.hasOwn(LIFE_ACTIONS, p.action)) || !short(p.reason, 200)) throw Error('Invalid life action');
   const nextInMinutes = p.nextInMinutes ?? 60;
@@ -51,10 +54,15 @@ export function parseLifeProposal(raw: string, requireDetail: boolean, goalIds: 
     || (d.learning !== undefined && (!d.goalId || !short(d.learning, 250)))
     || (d.shareThought !== undefined && !short(d.shareThought, 160)))) throw Error('Invalid life experience');
   if (p.purchase && (!Number.isFinite(p.purchase.amount) || p.purchase.amount <= 0 || !short(p.purchase.description, 160))) throw Error('Invalid life purchase');
+  const f = d?.followUp;
+  if (f && (!short(f.topic, 100) || !['open', 'closed'].includes(f.status)
+    || (f.id !== undefined && !threadIds.includes(f.id)) || (f.status === 'closed' && !f.id)
+    || (f.status === 'open' && !short(f.next, 160)))) throw Error('Invalid life follow-up');
   return { action: p.action, reason: p.reason, nextInMinutes, ...(d ? { detail: {
     activity: d.activity, summary: d.summary, feeling: d.feeling, moodDelta: d.moodDelta, participants: d.participants,
     ...(d.goalId ? { goalId: d.goalId } : {}), ...(d.step ? { step: d.step } : {}), ...(d.learning ? { learning: d.learning } : {}),
     ...(d.shareThought ? { shareThought: d.shareThought } : {}),
+    ...(f ? { followUp: { id: f.id, topic: f.topic, next: f.status === 'open' ? f.next : undefined, status: f.status } } : {}),
   } } : {}), ...(p.purchase ? { purchase: { amount: p.purchase.amount, description: p.purchase.description } } : {}) };
 }
 
@@ -81,9 +89,10 @@ export function chooseLifeCue(seed: string, place: string, available: string[], 
 }
 
 export function availableLifeActions(state: { activity: { place: string; source: string; until: number }; resources?: { energy: number; freeMinutes: number } },
-  now: number, routineUntil: number, asleep: boolean): string[] {
+  now: number, routineUntil: number, asleep: boolean, weather?: LifeWeather): string[] {
   if (asleep || !['simulated_routine', 'simulated_commute'].includes(state.activity.source) && state.activity.until > now) return [];
   return Object.entries(LIFE_ACTIONS).filter(([, action]) => state.activity.place === action.place
+    && !(action.destination === 'outside' && outdoorWeatherReason(weather))
     && now + action.minutes * 60000 <= routineUntil && (state.resources?.energy ?? 0) + action.energy >= 15
     && (!action.discretionary || (state.resources?.freeMinutes ?? 0) >= action.minutes)).map(([id]) => id);
 }

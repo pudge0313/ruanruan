@@ -20,6 +20,7 @@ import { createFishingTools } from './fishing.js';
 import {createCrossConversation} from './cross-conversation.js';
 import {createCrossDeliveryPlans} from './cross-delivery.js';
 import type {MemoryScope} from './memory-fact-store.js';
+import { createRecallEvidence } from './memory-evidence.js';
 
 export const WECHAT_TOOL_SPECS = [
   { type: 'function', name: 'memory_recall', description: '按人物和主题检索事实、交流及实际微信原话。群聊查本群，私聊可接续双方参与过的公开群话题；需要某个群的前文可填room名称。按主体、陈述者、有效时间、计划/转述和来源判断，不按最新日期直接覆盖。',
@@ -52,6 +53,7 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
   const viewedImages:string[]=[];
   const recognizedMedia:RecognizedMedia[]=[];
   const recalledRoomContext:RoomSnapshot[]=[];
+  const recalledMemory = createRecallEvidence({ accountId, peerId, roomId: options.roomId });
   let roomBefore=options.roomContext?.messages[0]?.id;
   const candidates: CatalogCandidate[] = [];
   let cross:ReturnType<typeof createCrossConversation>|undefined;
@@ -88,7 +90,7 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
   return {
     specs: [...fishing.specs,...(crossPlans?.specs??[]), ...(options.roomId?[{type:'function',name:'media_view',description:'按需查看当前群消息中的实际图片或图片表情包。id来自群上下文的media.id或replyTo.media.id。引用指向原图，不是新发了一张图。需要小字或细节时可用detail=true或crop=[x,y,width,height]（0至1比例）看局部；未知图片不猜测。',inputSchema:{type:'object',properties:{id:{type:'string'},detail:{type:'boolean'},crop:{type:'array',items:{type:'number',minimum:0,maximum:1},minItems:4,maxItems:4}},required:['id'],additionalProperties:false}}]:[]), ...WECHAT_TOOL_SPECS.map(spec=>spec.name==='character_scene' && imageConfig ? {...spec,description:spec.description+' 当前已启用异步生图：愿意分享且没有合适照片时用allowGeneration=true，并附scene画面描述、caption配文；优先素材，后台生成不阻塞文字。杂货店的收银台、货架通道、杯子区、门面有固定店景参考，会返回sceneReferences；可用sceneReferenceId明确选择，或在scene说明区域、时段后自动匹配。返回generation_proposed后在状态imageRequestId确认。'} : spec), ...(memeEnabled ? [MEME_TOOL_SPEC] : []), ...(options.currentUser === undefined ? [] : [MEMORY_WRITE_SPEC])], candidates, imageRequests, viewedImages,
     get crossDeliveries(){return crossPlans?.plans;},
-    recalledRoomContext, recognizedMedia, fishingEvidence: fishing.evidence,
+    recalledRoomContext, recalledMemory: recalledMemory.records, recognizedMedia, fishingEvidence: fishing.evidence,
     get forgotten() { return forgotten; },
     appendUser(text: string, ids: string[] = []) {
       options.currentUser = [options.currentUser, text].filter(Boolean).join('\n');
@@ -142,7 +144,7 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
         }
         if (args.operation === 'forget') {
           if (args.facts) {
-            const ids = memory.forgetFacts(args.facts, factSources(true)); forgotten = true;
+            const ids = memory.forgetFacts(args.facts, factSources(true)); forgotten = true; recalledMemory.clear();
             return { removed: true, ids };
           }
           if (typeof args.id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(args.id)) throw new Error('forget需要先查到现有记忆id');
@@ -151,6 +153,7 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
             removed: false, status: 'split_required', notes: [note],
             instruction: '这是旧复合记录，不能按整条删除。先split为有来源的独立事实，再只forget指定目标；不能声称已经删除。' };
           const removed = memory.forget(args.id); forgotten ||= removed;
+          if (removed) recalledMemory.clear();
           return { removed, id: args.id };
         }
         if (args.operation === 'remember' && args.facts) {
@@ -212,13 +215,13 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
           });
         for (const row of messages) recalledSourceIds.add(row.id);
         for (const doc of semantic?.hits ?? []) for (const id of doc.sourceIds) recalledSourceIds.add(id);
-        return { semantic,roomHistory,publicContext, facts:memory.recallFacts(args.query,scopes),
+        return recalledMemory.capture(args.query, { semantic,roomHistory,publicContext, facts:memory.recallFacts(args.query,scopes),
           notes: memory.recall(args.query).filter(note => note.kind !== 'task'),
           ownLife: memory.life.recall(args.query),
           handoff: rankMemories(state.handoff ? [{ id: 'handoff', kind: 'task', text: state.handoff }] : [], args.query)
             .slice(0, 1).map(row => ({ text: row.text.slice(0, 4000), source: 'saved_summary', delivery: 'legacy_not_verified' })),
           history: memory.searchHistory(args.query),
-          messages: messages.map(row => ({ id: row.id, at: row.at, direction: row.direction, text: row.text.slice(0, 4500), payload: row.payload })) };
+          messages: messages.map(row => ({ id: row.id, at: row.at, direction: row.direction, text: row.text.slice(0, 4500), payload: row.payload })) });
       }
       if (name === 'character_scene') {
         if (args.kind !== undefined && !['image', 'video'].includes(args.kind)) throw new Error('不支持的素材类型');

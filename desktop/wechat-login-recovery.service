@@ -1,0 +1,14 @@
+[Unit]
+Description=Try remembered WeChat login and notify the owner when confirmation is required
+After=wechat-desktop-bridge.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/PATH/TO/ruanruan/desktop
+ExecStart=/usr/bin/python3 login_recovery.py
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+TimeoutStartSec=190
+MemoryMax=160M
+CPUQuota=30%
+

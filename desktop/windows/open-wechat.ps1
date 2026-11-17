@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $LocalPort = 13390
 $LocalUrl = "http://127.0.0.1:$LocalPort/"
-$SshTarget = 'DEPLOY_USER@SERVER'
+$SshTarget = 'DEPLOY_USER@SERVER_PRIVATE_IP'
 $SshProcess = $null
 
 function Test-TunnelPort {

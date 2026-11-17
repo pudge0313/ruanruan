@@ -18,3 +18,10 @@ export function expressionHints(text: string) {
   return [...new Set([...text.matchAll(/\[([^\]\n]{1,12})\]/gu)].map(m=>m[1]))]
     .filter(name=>HINTS[name]).map(name=>({name,possibleMeaning:HINTS[name]}));
 }
+
+/** Outbound character text only. WeChat [labels], asset IDs, ordinary numbers
+ * and text copyright/trademark signs remain valid; names/evidence stay intact. */
+export function hasUnicodeEmoji(text: string) {
+  const visible = text.replace(/[©®™](?!\uFE0F)/gu, '');
+  return /\p{Extended_Pictographic}|\p{Emoji_Presentation}|\p{Regional_Indicator}|\p{Emoji_Modifier}|[0-9#*]\uFE0F?\u20E3/u.test(visible);
+}

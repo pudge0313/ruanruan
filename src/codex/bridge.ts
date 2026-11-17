@@ -25,6 +25,7 @@ export interface CodexRunOptions {
   llmFingerprint?: string;
   reviewTarget?: CodexModelTarget;
   repairTarget?: CodexModelTarget;
+  replyDecisionTarget?: import('../reply-decision.js').ReplyDecisionTarget;
   generationProvider?: 'api' | 'codex';
   nextInput?: () => { text: string; ids: string[] } | undefined;
   onInputAccepted?: (ids: string[]) => void;
@@ -59,9 +60,14 @@ export interface CodexRunOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   onEvent?: (event: any) => void;
+  onTextDelta?: (text: string) => void;
 }
 
 export interface CodexRunResult {
+  // Host-observed dynamic tool attempts in this turn, including failed calls.
+  toolCalls?: number;
+  replyDecision?: import('../reply-decision.js').ReplyDecisionReport;
+  generationSkipped?: boolean;
   usageDetails?:import('../usage.js').UsageDetails;
   cacheWriteInputTokens?:number;
   crossDeliveries?:import('../cross-delivery.js').CrossDelivery[];
@@ -70,6 +76,7 @@ export interface CodexRunResult {
   retainedDraft?: Pick<CodexRunResult,'replyText'|'characterUpdate'|'mediaCandidates'>;
   recognizedMedia?: RecognizedMedia[];
   recalledRoomContext?: import('../desktop/room-context.js').RoomSnapshot[];
+  recalledMemory?: import('../memory-evidence.js').RecalledMemoryEvidence[];
   observedImages?:string[];
   // Application decision, never inferred from an empty/failed model response.
   replyDisposition?: 'no_reply';

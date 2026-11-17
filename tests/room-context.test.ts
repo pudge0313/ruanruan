@@ -3,10 +3,37 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {createRoomStore,ROOM_STANDBY_MS,ROOM_ACTIVE_MS,type RoomEvent} from '../src/desktop/room-context.js';
+import {createRoomStore,ROOM_STANDBY_MS,ROOM_ACTIVE_MS,ROOM_AMBIENT_BATCH_MS,type RoomEvent} from '../src/desktop/room-context.js';
 import {expressionHints} from '../src/wechat/expression.js';
 import {createMemoryStore} from '../src/memory.js';
 import {createRelationshipStore} from '../src/relationship.js';
+test('ambient group chatter becomes one durable batch without merging speaker identities',t=>{
+ const dir=mkdtempSync(join(tmpdir(),'room-batch-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const rooms=createRoomStore(dir),now=1000000;
+ const event=(i:number):RoomEvent=>({id:'batch-'+i,roomId:'r@chatroom',roomName:'群',actorId:i%2?'a':'b',actorName:i%2?'甲':'乙',self:false,at:now+i*1000,text:'消息'+i,kind:'text'});
+ rooms.record({...event(0),id:'self',actorId:'ruanruan',actorName:'阮阮',self:true,baseline:false});
+ for(let i=1;i<=6;i++){const e=event(i);rooms.record(e);assert.equal(rooms.consider(e,false,e.at,false,true),undefined);}
+ const restored=createRoomStore(dir),due=now+1000+ROOM_AMBIENT_BATCH_MS;
+ assert.deepEqual(restored.due(due-1),[]);
+ assert.deepEqual(restored.due(due),[{roomId:'r@chatroom',eventId:'batch-6'}]);
+ assert.equal(restored.consider(event(6),false,due,true,true),'ambient');
+ assert.deepEqual(restored.due(due+60000),[]);
+ const context=restored.snapshot('r@chatroom');assert.equal(context.messages.length,7);
+ assert.equal(context.messages.find(m=>m.id==='batch-1')?.speakerId,'a');
+ assert.equal(context.messages.find(m=>m.id==='batch-2')?.speakerId,'b');
+});
+
+test('a direct mention preempts the pending ambient batch and is not replayed by its timer',t=>{
+ const dir=mkdtempSync(join(tmpdir(),'room-direct-batch-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const rooms=createRoomStore(dir),now=1000000;
+ const e:RoomEvent={id:'at',roomId:'r@chatroom',roomName:'群',actorId:'a',actorName:'甲',self:false,at:now,text:'你好',kind:'text'};
+ assert.equal(rooms.consider(e,true,now,false,true),'direct');
+ assert.equal(rooms.consider({...e,id:'follow'},false,now+1000,false,true),undefined);
+ assert.equal(rooms.consider({...e,id:'b-background',actorId:'b'},false,now+1500,false,true),undefined);
+ assert.deepEqual(rooms.due(now+ROOM_AMBIENT_BATCH_MS+1000),[{roomId:'r@chatroom',eventId:'follow'}]);
+ assert.equal(rooms.consider({...e,id:'at-again'},true,now+2000,false,true),'direct');
+ assert.deepEqual(rooms.due(now+ROOM_AMBIENT_BATCH_MS+3000),[]);
+});
 test('textual @ keeps active speakers in the conversation without waking unrelated speakers',t=>{
  const dir=mkdtempSync(join(tmpdir(),'room-text-at-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
  const rooms=createRoomStore(dir),now=1000000;
@@ -85,6 +112,54 @@ test('mentions open a five minute active conversation; unrelated members do not 
  assert.equal(rooms.consider(event('expired'),false,now+60000+ROOM_ACTIVE_MS),undefined);
  assert.equal(rooms.consider(event('quoted-self'),true,now+60000+ROOM_ACTIVE_MS+1),'direct');
  assert.equal(rooms.consider({...event('talk-to-other'),replyTo:{actorId:'b',text:'其他话题'}},false,now+60000+ROOM_ACTIVE_MS+2),'ambient');
+});
+test('a confirmed voluntary reply promotes its imported baseline and opens the room to new speakers until idle',t=>{
+ const dir=mkdtempSync(join(tmpdir(),'room-voluntary-active-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const rooms=createRoomStore(dir),now=1000000;
+ const event=(id:string,actorId:string,at:number):RoomEvent=>({id,roomId:'r@chatroom',roomName:'群',actorId,actorName:actorId,self:false,at,text:'接着这个话题',kind:'text'});
+ const trigger=event('trigger','a',now);rooms.record(trigger);rooms.consider(trigger,false,now);
+ const check=now+ROOM_STANDBY_MS;assert.equal(rooms.consider(trigger,false,check,true),'ambient');
+ const own={...event('confirmed','self',check+1000),self:true};
+ rooms.record({...own,baseline:true});
+ assert.equal(rooms.consider(event('before-proof','b',check+2000),false,check+2000),undefined);
+ rooms.record({...own,baseline:false},'a');
+ const restored=createRoomStore(dir);
+ assert.equal(restored.recent('r@chatroom').find(row=>row.id===own.id)!.baseline,false);
+ assert.equal(restored.consider(event('new-speaker','b',check+4*60_000),false,check+4*60_000),'ambient');
+ assert.equal(restored.consider(event('nearby-chat','c',own.at+ROOM_ACTIVE_MS-1),false,own.at+ROOM_ACTIVE_MS-1),'ambient');
+ assert.equal(restored.consider(event('idle','b',own.at+ROOM_ACTIVE_MS),false,own.at+ROOM_ACTIVE_MS),undefined,'other speakers alone cannot keep an unanswered conversation active');
+ restored.record({...own,baseline:false},'a');
+ assert.equal(restored.consider(event('after-replay','d',own.at+ROOM_ACTIVE_MS+1),false,own.at+ROOM_ACTIVE_MS+1),undefined,'receipt replay cannot reopen the expired window');
+ assert.deepEqual(restored.due(check+4*60_000+ROOM_STANDBY_MS),[], 'the next standby deadline follows the last evaluated candidate');
+ assert.equal(restored.due(own.at+ROOM_ACTIVE_MS-1+ROOM_STANDBY_MS)[0]?.eventId,'after-replay');
+});
+test('confirmed reply participants stay bound to their own turn while a new speaker can join and continue',t=>{
+ const dir=mkdtempSync(join(tmpdir(),'room-participant-binding-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const rooms=createRoomStore(dir),now=1000000;
+ const event=(id:string,actorId:string,at:number):RoomEvent=>({id,roomId:'r@chatroom',roomName:'群',actorId,actorName:actorId,self:false,at,text:'接话',kind:'text'});
+ rooms.record({...event('reply-a','self',now),self:true,baseline:false},'a');
+ assert.equal(rooms.consider(event('b-joins','b',now+60_000),false,now+60_000),'ambient');
+ rooms.record({...event('still-answering-a','self',now+61_000),self:true,baseline:false},'a');
+ const latest=now+61_000;
+ assert.equal(rooms.consider(event('b-not-yet-answered','b',latest+ROOM_ACTIVE_MS-1),false,latest+ROOM_ACTIVE_MS-1),'ambient');
+ assert.equal(rooms.consider(event('b-did-not-prolong','b',latest+ROOM_ACTIVE_MS),false,latest+ROOM_ACTIVE_MS),undefined);
+ rooms.record({...event('reply-b','self',latest+ROOM_ACTIVE_MS+1000),self:true,baseline:false},'b');
+ const second=latest+ROOM_ACTIVE_MS+1000;
+ assert.equal(rooms.consider(event('b-continues','b',second+4*60_000),false,second+4*60_000),'ambient');
+ assert.equal(rooms.consider(event('still-active','b',second+6*60_000),false,second+6*60_000),'ambient');
+});
+test('a follow-up received between the real send and its receipt is reconsidered once without waiting for standby',t=>{
+ const dir=mkdtempSync(join(tmpdir(),'room-receipt-gap-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const rooms=createRoomStore(dir),now=1000000;
+ const event=(id:string,actorId:string,at:number):RoomEvent=>({id,roomId:'r@chatroom',roomName:'群',actorId,actorName:actorId,self:false,at,text:'接话',kind:'text'});
+ const first=event('first','a',now);rooms.record(first);rooms.consider(first,false,now);
+ const check=now+ROOM_STANDBY_MS;rooms.consider(first,false,check,true);
+ const sentAt=check+1000,next=event('early-followup','b',sentAt+100);rooms.record(next);
+ assert.equal(rooms.consider(next,false,next.at),undefined);
+ rooms.record({...event('own','self',sentAt),self:true,baseline:false},'a');
+ assert.deepEqual(rooms.due(next.at+1),[{roomId:'r@chatroom',eventId:next.id}]);
+ assert.equal(rooms.consider(next,false,next.at+1,true),'ambient');
+ assert.deepEqual(rooms.due(next.at+2),[]);
 });
 test('late reference media enriches the same event and refreshes already supplied context',t=>{
  const dir=mkdtempSync(join(tmpdir(),'room-reference-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));

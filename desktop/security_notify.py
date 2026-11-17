@@ -86,10 +86,22 @@ def _result(record,path,config):
 
 
 def _deliver(record,path,config,now):
+    if record['status'] not in ('accepted','uncertain','blocked','expired'):
+        expiry=record.get('expiresAt',record.get('createdAt',now)+config.get('maxPendingAgeSeconds',1800))
+        valid=now<=expiry
+        guard=record.get('loginGuard')
+        if guard:
+            try:
+                state=json.loads(Path(guard['statePath']).read_text())
+                valid=valid and state.get('episode')==guard['episode'] and state.get('stage') in ('qr','phone','unavailable')
+            except (OSError,ValueError,KeyError):valid=False
+        if not valid:
+            record.update(status='expired',error='提醒已过期或故障已恢复，不补发旧通知')
+            _save(path,record)
     if record['accountId']!=config['accountId']:
         record.update(status='blocked',error='通知账号绑定已变化，保留原通知等待核对')
         _save(path,record);return _result(record,path,config)
-    if record['status'] in ('accepted','uncertain','blocked'):
+    if record['status'] in ('accepted','uncertain','blocked','expired'):
         return _result(record,path,config)
     if record['status']=='sending':
         record.update(status='uncertain',error='进程在发送确认前中断，未自动重发')
@@ -112,7 +124,8 @@ def _deliver(record,path,config,now):
                   attemptedAt=now,error='')
     _save(path,record)
     try:
-        receipt=sender.send(record['text'],record['clientId'])
+        receipt=(sender.send_image(record['attachmentPath'],record['clientId']) if record.get('attachmentPath')
+                 else sender.send(record['text'],record['clientId']))
         if receipt.get('accepted') is not True:
             record.update(status='uncertain',error='通知未取得明确接口确认，未自动重发')
         else:record.update(status='accepted',acceptedAt=now,retryAt=None)
@@ -128,7 +141,7 @@ def _deliver(record,path,config,now):
     return _result(record,path,config)
 
 
-def _queue(text,client_id,config,attempt=True):
+def _queue(text,client_id,config,attempt=True,metadata=None):
     root=_outbox(config)
     path=root/(hashlib.sha256(client_id.encode()).hexdigest()+'.json')
     with path.with_suffix('.lock').open('a') as lock:
@@ -137,6 +150,7 @@ def _queue(text,client_id,config,attempt=True):
         else:
             record={'version':1,'clientId':client_id,'accountId':config['accountId'],'text':text,
                     'createdAt':time.time(),'status':'pending','attempts':0,'retryAt':0}
+            record.update(metadata or {})
             _save(path,record)
         return _deliver(record,path,config,time.time()) if attempt else _result(record,path,config)
 
@@ -152,7 +166,7 @@ def retry_notifications(config,limit=3):
             try:record=json.loads(path.read_text())
             except (ValueError,OSError):
                 summary['damaged']=summary.get('damaged',0)+1;continue
-            if record.get('status') not in ('accepted','uncertain','blocked') and processed<limit:
+            if record.get('status') not in ('accepted','uncertain','blocked','expired') and processed<limit:
                 before=(record.get('status'),record.get('attempts'))
                 _deliver(record,path,config,time.time())
                 if before!=(record.get('status'),record.get('attempts')):processed+=1
@@ -161,9 +175,21 @@ def retry_notifications(config,limit=3):
     return summary
 
 
+def notify_login(value,config,state_path):
+    """One current login incident, with a short-lived image rather than a server path."""
+    guard={'statePath':str(state_path),'episode':value['episode']}
+    metadata={'expiresAt':time.time()+180,'loginGuard':guard}
+    result=_queue('【阮阮微信登录】\n'+value['reason'],
+        'wechat-login-'+value['episode']+'-'+value['stage'],config,metadata=metadata)
+    if value.get('screenshotPath'):
+        result=_queue('', 'wechat-login-'+value['episode']+'-'+value['stage']+'-image',config,
+                      metadata={**metadata,'attachmentPath':value['screenshotPath']})
+    return result
+
+
 def notify_control(value, config,attempt=True):
     text=('【阮阮微信账号提醒】\n'+value['reason']+
-          '\n已停止相关微信自动操作，保留待发送内容和现场；未点击验证、重登或申诉。'+
+          '\n已停止相关微信自动操作并保留现场；安全核验、验证码和申诉交由管理者处理。'+
           '\n时间：'+value['detectedAt']+
           ('\n截图：'+value['screenshotPath'] if value.get('screenshotPath') else '\n现场截图暂不可取得。'))
     return _queue(text,'wechat-account-alert-'+value['id'],config,attempt)
@@ -179,7 +205,7 @@ def notify_runtime(value, config,attempt=True):
 def recover_retained(settings_path,config):
     """Recover the gap between persisting a failure and starting its notifier."""
     root=Path(settings_path).resolve().parent
-    sources=[(root/'alert.json',notify_control)]
+    sources=[(root/'database-state/alert.json',notify_control),(root/'alert.json',notify_control)]
     try:
         runtime_config=json.loads((root/'app/runtime-notifications.json').read_text())
         runtime_enabled=runtime_config.get('enabled') is True and Path(runtime_config['settingsPath']).resolve()==Path(settings_path).resolve()
@@ -191,6 +217,10 @@ def recover_retained(settings_path,config):
             value=json.loads(path.read_text())
             if value.get('notificationDeliveryVersion')!=1:continue
             if notify is notify_control and value.get('kind') not in ('security','logout'):continue
+            if notify is notify_control and value.get('kind')=='logout':
+                try:
+                    if json.loads(Path(settings_path).read_text()).get('loginRecovery',{}).get('enabled'):continue
+                except (OSError,ValueError):pass
             previous=value.get('notification')
             if previous=='disabled' or isinstance(previous,dict) and previous.get('status')=='accepted':continue
             notify(value,config,attempt=False)

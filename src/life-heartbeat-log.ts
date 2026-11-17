@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import type { createCharacterMetrics } from './character-metrics.js';
 
 type Metrics = ReturnType<typeof createCharacterMetrics>;
-export function createHeartbeatLog(directory: string, metrics: Metrics) {
+export function createHeartbeatLog(directory: string, metrics: Metrics, context?: (at: number) => unknown) {
   function use<T>(fn: (db: DatabaseSync) => T): T {
     const db = new DatabaseSync(join(directory, 'heartbeat-log.sqlite3'));
     try {
@@ -41,8 +41,8 @@ export function createHeartbeatLog(directory: string, metrics: Metrics) {
       const prior = db.prepare('SELECT value FROM heartbeats ORDER BY at DESC,rowid DESC LIMIT 1').get();
       const last = prior ? JSON.parse(String(prior.value)) : undefined;
       const id = attemptId ?? randomUUID();
-      const entry = { id, at, kind: attemptId ? 'started' : 'check', attemptId, before, after,
-        previous: last ? { at: last.finishedAt ?? last.at, after: last.after } : undefined };
+      const entry = { id, at, kind: attemptId ? 'started' : 'check', attemptId, before, after, context: context?.(at),
+        previous: last ? { at: last.finishedAt ?? last.at, after: last.after, context: last.context } : undefined };
       db.prepare('INSERT INTO heartbeats VALUES(?,?,?)').run(id, at, JSON.stringify(entry));
       return entry;
     });
@@ -52,7 +52,7 @@ export function createHeartbeatLog(directory: string, metrics: Metrics) {
     use(db => {
       const row = db.prepare('SELECT value FROM heartbeats WHERE id=?').get(attemptId);
       const entry = row ? JSON.parse(String(row.value)) : { id: attemptId, at, attemptId, before };
-      Object.assign(entry, { kind: committed ? 'committed' : 'discarded', after, finishedAt: at, error });
+      Object.assign(entry, { kind: committed ? 'committed' : 'discarded', after, finishedAt: at, error, context: context?.(at) });
       db.prepare('INSERT OR REPLACE INTO heartbeats VALUES(?,?,?)').run(attemptId, entry.at, JSON.stringify(entry));
     });
   }

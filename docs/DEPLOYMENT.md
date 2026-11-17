@@ -6,6 +6,12 @@
 
 安装顺序是：**本机检查 → 编译与离线验证 → 禁用状态的配置 → 登录桌面 → 真人扫码及身份核对 → prepare → 启用自动收发**。模板中的主机路径、网卡、地址和资源限制需要适配；私有素材与凭据不在仓库，不是零配置安装包。
 
+## V1.1.0：空库安装与已有实例升级
+
+本仓库只发布建表、迁移和初始化代码，不上传 SQLite/SQLCipher 文件、WAL/SHM、聊天、账号绑定、关系值或向量数据。新安装在自己的私有目录首次使用各模块时自动建库；角色初始生活值来自代码设定，不来自开发实例。详见 [数据库结构与初始化](DATABASE.md)。
+
+已有实例升级前备份私有运行目录；更新代码不清空库、不重建收件游标、不再次运行首次 activate。安装与升级仍需按下面的路径、网络和模型配置逐项核对。软件版本 1.1.0 不改变人格 V2 的核心段落。
+
 ## 1. 依赖与主机检查
 
 先读 [根 AGENTS.md](../AGENTS.md)、[桌面 AGENTS.md](../desktop/AGENTS.md) 和 [桌面运行说明](../desktop/README.md)。需要 Linux、Node.js **>= 22.13.0**、npm、Git、Python **>= 3.11**、Docker Engine/Compose、systemd 系统及用户服务、`flock`、`ip`、`iptables`、SSH，以及兼容的 Codex CLI/app-server。模型走 API 时仍需本地 app-server 编排。当前容器与原生依赖主要面向 x86_64；其他架构须先核对镜像、SQLCipher、sqlite-vec、OCR 和音频依赖。
@@ -85,9 +91,9 @@ chmod 600 "$RR_DATA/bridge.json" "$RR_DATA/app/providers/character-models.json"
 
 | 职责 | model | reasoningEffort | serviceTier |
 | --- | --- | --- | --- |
-| generation | `gpt-6-sol` | `low` | `default` |
-| review | `gpt-6-sol` | `low` | `default` |
-| repair（正文修稿） | `gpt-6.1-sol` | `medium` | `default` |
+| generation | `gpt-6-luna` | `none` | `fast` |
+| review | `gpt-6-luna` | `none` | `fast` |
+| repair（正文修稿） | `gpt-6-luna` | `none` | `fast` |
 
 **模型接入与选择：** 本项目适配 Codex CLI（`app-server`）以及 OpenAI 格式的模型 API；主对话接入固定使用 Responses API，第三方端点须支持 `/responses`、流式输出与工具调用。仅支持 Chat Completions 的服务需先经过提供 Responses 转换的网关。API 模式仍使用本地 Codex CLI 编排，不代表本地模型推理。
 
@@ -117,6 +123,8 @@ node scripts/llm-backend.mjs --desktop status
 ```
 
 该命令只查配置，不验证模型可用性。模型脚本默认读取 `$HOME/.wechat-codex-desktop/app`，`WCB_DATA_DIR` 可指定实例；`use <已配置供应方>` 只修改选中实例，`scope: character` 同步该实例心跳后端。角色模型、额外 ASR/生图/embedding 和后台模型的权限及额度分别核对，不自动换供应方或计费通道。
+
+人物提示词的V1备份、V2重构与切换见 [提示词版本](../personas/ruanruan/README.md)。`node scripts/persona-version.mjs V1` / `V2` 切换整套生成与审稿文件，`status` 查看当前版本。运行实例的 `prompt-bundle` 链接到项目 `personas/ruanruan/prompt-bundle` 时，下一轮自动生效，正在执行的一轮保留原提示词配对；记忆与账本继续保留。复制文件部署需同步更新所选版本的两个文件。
 
 ## 4. 桌面、直连与人工接管
 
@@ -169,7 +177,7 @@ ssh -N -T -L 127.0.0.1:13390:127.0.0.1:3290 \
 
 保持隧道运行，用桌面密码访问 **http://127.0.0.1:13390/**。转发的是 HTTP，不能直接把 URL 改成 HTTPS；非 localhost 入口须配置可信 HTTPS 和 WebSocket 转发。Windows 可适配 `desktop/windows/` 的一键脚本。
 
-真人扫描官方微信客户端二维码、完成手机确认，核对人物微信号、管理员微信号、唯一备注和当前管理员会话。账号核验、异常登录或封禁提示交真人处理，程序不点击验证、重登或申诉。核实后设置本地变量：
+真人扫描官方微信客户端二维码、完成手机确认，核对人物微信号、管理员微信号、唯一备注和当前管理员会话。账号核验、异常登录或封禁提示交真人处理。普通退出登录的默认账号恢复属于可选配置；扫码、手机确认、验证和申诉仍由真人完成。核实后设置本地变量：
 
 ```bash
 export RR_ACCOUNT_WECHAT_ID='<VERIFIED_CHARACTER_WECHAT_ID>'
@@ -247,6 +255,7 @@ journalctl --user -u wechat-desktop-database.service -n 40 --no-pager
 | 私有素材 | 素材不在仓库。将 `WCB_MEDIA_ROOT` 指向服务器真实目录，包含 `素材索引.json` 和索引中的图片/视频/表情文件；不用 Windows 映射盘。变量需覆盖 bridge 和 systemd worker，仅在 SSH shell 导出不够。缺少素材时本地检索为空，文字聊天仍可用。`scripts/refresh-local-media.mjs --root` 只更新已有本地素材索引。 |
 | 语音 | reader 镜像带 ffmpeg/pilk；ASR 另需 `app/providers/asr.json` 及所选供应方配置。无服务/解码失败保持未知；转写可能有错，真实语音由真人验收。 |
 | 人物心跳 | 模板 `systemd/ruanruan-heartbeat.service` 使用人物 app、desktop runtime 与同一生活账本。API 模式需 `providers/heartbeat.json`，连接/凭据从 `providers/openai-embeddings.json` 读取；本地约 7 分钟检查，模型尝试至少间隔 45 分钟、每日最多 24 次。 |
+| 所在地天气 | 与人物心跳共用进程，每 15 分钟更新一次，无额外模型调用；聊天只读缓存。默认杭州（30.2741, 120.1551）城市参考点。迁居时在 `<APP_DIRECTORY>/character-life/weather.json` 设置 `{"location":{"city":"城市名","latitude":纬度,"longitude":经度}}`，下一次后台检查使用新地点，旧城市缓存立即失效。通过 HTTPS 访问 `api.open-meteo.com`，请求最长 6 秒，失败不阻断聊天；无需天气 API Key。`weather-cache.json` 是可重建缓存，不入发布树。 |
 | 生图与向量检索 | 各自需要供应方和凭据，素材引用须真实存在；没有配置时明确哪些能力不可用。后台模型调用另计用量。 |
 | 视觉恢复 / 自动修复 | `database.json` 的 `modelRecovery.enabled`、`autoRepair.enabled` 及修复服务控制；先验证基本收发，再按需要启用并设置资源预算。 |
 | 外部通知 | 可选适配器负责账号安全和运行故障通知；在本机配置独立目的地与凭据。未接入时保留本地告警、暂停和日志，并标记外部通知不可用。投递状态须单独确认。 |
@@ -276,3 +285,7 @@ python3 scripts/backup-character-state.py restore-drill '<SNAPSHOT_DIRECTORY>' -
 交付变更文件、本机配置与数据位置、离线结果、状态/启停/日志命令、网页入口、接管退出方法、可选能力状态及剩余人工步骤。分别报告离线验证、服务运行和真实送达；不要声称零配置或全部验收。
 ```
 
+
+### 本版可选功能
+
+[直播接口](LIVE-API.md) 使用独立运行目录；[主动联系](PROACTIVE.md) 示例默认关闭。模型名称和推理档位以接入端点实际支持为准，M0 和后台整理/生活模型分别配置。新记忆架构尚未实施，不能把发布升级当作记忆库重建。

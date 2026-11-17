@@ -72,7 +72,8 @@ test('current activity cannot reroll a saved shift; generation and review receiv
   assert.equal(snapshot.activity.source, 'dialogue:real-sent');
   assert.equal(snapshot.dayPlan?.backdrop?.shift, today.shift);
   assert.deepEqual(snapshot.weekPlan.days, week.days);
-  const batch = life.claim(monday + 2000, true)!;
+  assert.equal(life.claim(monday + 2000, true), undefined, 'keep the spoken activity without a model call when no action is executable');
+  const batch = life.claim(monday + 61 * 60000, true)!;
   assert.deepEqual(batch.weekPlan?.days, week.days);
   assert.match(lifeOptions(batch, root, root).prompt, /本周固定班表/);
   assert.equal(dailyLifePlan(monday, { place: 'shop' }, 'off').backdrop?.shift, 'off');

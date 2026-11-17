@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 const directory = join(process.env.WCB_DATA_DIR ?? join(homedir(), '.wechat-codex-desktop', 'app'), 'providers');
 const path = join(directory, 'heartbeat.json');
-let config = { backend: 'codex', apiModel: 'gpt-6.1-sol', codexModel: 'gpt-6-luna' };
+let config = { backend: 'codex', apiModel: 'gpt-6-luna', codexModel: 'gpt-6-luna', reasoningEffort:'low' };
 try { config = { ...config, ...JSON.parse(readFileSync(path, 'utf8')) }; }
 catch (error) { if (error.code !== 'ENOENT') throw error; }
 const backend = process.argv[2];
@@ -15,4 +15,4 @@ if (backend && backend !== 'status') {
   writeFileSync(temp, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 }); renameSync(temp, path);
 }
 console.log(JSON.stringify({ backend: config.backend, model: config.backend === 'api' ? config.apiModel : config.codexModel,
-  reasoningEffort: 'medium', effective: 'next heartbeat; active attempt keeps its selected provider' }, null, 2));
+  reasoningEffort: config.reasoningEffort ?? 'low', effective: 'next heartbeat; active attempt keeps its selected provider' }, null, 2));

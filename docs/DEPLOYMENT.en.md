@@ -6,6 +6,12 @@ This repository deploys a character on the official Linux personal-WeChat client
 
 Follow this order: **host checks → build/offline validation → disabled configuration → desktop login → human scan and identity checks → preparation → activation**. Adapt host paths, interfaces, addresses and resource limits. Credentials and private media are supplied locally; this is not a zero-configuration package.
 
+## V1.1.0: fresh databases and existing installations
+
+The repository ships schema/migration/initialization code only. SQLite/SQLCipher files, WAL/SHM, account bindings, conversations, relationship values and vectors are excluded. Modules create local databases when first used. Initial fictional life values come from code, not a deployed instance. See [database architecture](DATABASE.en.md).
+
+Back up private runtime data before upgrading. A source update must not clear databases, reset intake cursors or repeat first-time activation. Software version 1.1.0 preserves the V2 persona core.
+
 ## 1. Dependencies and host checks
 
 Read [root AGENTS.md](../AGENTS.md), [desktop AGENTS.md](../desktop/AGENTS.md) and the [desktop operations reference](../desktop/README.md). These operational references and persona prompts are currently in Chinese. Required components include Linux, Node.js **≥ 22.13.0**, npm, Git, Python **≥ 3.11**, Docker Engine/Compose, systemd system/user services, `flock`, `ip`, `iptables`, SSH and a compatible Codex CLI/app-server. API-backed models still use local app-server orchestration. Containers/native dependencies mainly target x86_64; check images, SQLCipher, sqlite-vec, OCR and audio dependencies on other architectures.
@@ -85,9 +91,9 @@ Set `exchangeDirectory` and `queueDirectory` in `bridge.json` to actual absolute
 
 | Role | Model | Reasoning effort | Service tier |
 | --- | --- | --- | --- |
-| Generation | `gpt-6-sol` | `low` | `default` |
-| Review | `gpt-6-sol` | `low` | `default` |
-| Revision | `gpt-6.1-sol` | `medium` | `default` |
+| Generation | `gpt-6-luna` | `none` | `fast` |
+| Review | `gpt-6-luna` | `none` | `fast` |
+| Revision | `gpt-6-luna` | `none` | `fast` |
 
 **Model integration and selection:** The project supports Codex CLI (`app-server`) and OpenAI-format model APIs. The main conversation path uses Responses API: providers must support `/responses`, streaming and tool calling. Chat-Completions-only services need a gateway with Responses conversion. API mode still uses local Codex CLI orchestration; it does not imply local model inference.
 
@@ -117,6 +123,8 @@ node scripts/llm-backend.mjs --desktop status
 ```
 
 This reports configuration, not model availability. Backend scripts default to `$HOME/.wechat-codex-desktop/app`; `WCB_DATA_DIR` selects another instance. `use <configured-provider>` changes only that instance; `scope: character` also synchronizes its heartbeat backend. Check permissions/quota for role models, ASR, images, embeddings and background models separately; do not silently switch providers or billing channels.
+
+Character prompts have a pre-refactor V1 backup and a V2 edition in `personas/ruanruan/versions`. Run `node scripts/persona-version.mjs V1` or `V2` to select a complete generation/review pair, or `status` to inspect it. Link the instance's `prompt-bundle` to the project's `personas/ruanruan/prompt-bundle` for next-turn loading. In-flight turns retain their captured pair; memory and financial state are preserved. Deployments using copied prompt files must update both files together.
 
 ## 4. Desktop, direct networking and manual takeover
 
@@ -247,6 +255,7 @@ Interactive browser access holds the shared UI lock until the last connection cl
 | Private media | Not supplied by the repository. Set `WCB_MEDIA_ROOT` to a real server directory with the expected catalog JSON and referenced images/videos/reactions, not a Windows mapped drive. Bridge and systemd workers need the variable; exporting it only in SSH is insufficient. Missing media yields empty local search while text chat remains available. `scripts/refresh-local-media.mjs --root` updates an existing catalog. |
 | Voice | The reader image includes ffmpeg/pilk; ASR additionally needs `app/providers/asr.json` and provider configuration. Missing service or failed decoding stays unknown. Transcripts may be wrong; a human accepts real voice behavior. |
 | Life heartbeat | `systemd/ruanruan-heartbeat.service` uses the character app, desktop runtime and same life ledger. API mode needs `providers/heartbeat.json`, with connection/credentials from `providers/openai-embeddings.json`. Local checks run about every seven minutes; model attempts are at least 45 minutes apart, capped at 24 per day. |
+| Character-city weather | Runs in the same life-daemon process every 15 minutes without another model call; chats only read the cache. The default is a Hangzhou city reference point (30.2741, 120.1551). After a move, set `<APP_DIRECTORY>/character-life/weather.json` to `{"location":{"city":"City name","latitude":LAT,"longitude":LON}}`. The next background check uses the new city; old-city cache is immediately ineligible. HTTPS access to `api.open-meteo.com` needs no weather API key. Requests time out after six seconds; failures do not block chats. `weather-cache.json` is rebuildable runtime data, excluded from releases. |
 | Images and vector recall | Require their provider configuration/credentials and existing reference assets. Report unavailable capabilities. Background calls have their own usage. |
 | Visual recovery / code repair | Controlled by `modelRecovery.enabled`, `autoRepair.enabled` in `database.json` and the repair service. Verify basic transport first, then configure budgets when enabling. |
 | External notifications | An optional adapter handles account/runtime alerts with an independently configured destination and credentials. Without it, local alerts, holds and logs remain, and external notification is unavailable. Confirm delivery separately. |
@@ -276,3 +285,7 @@ Do not run live model samples, send synthetic messages, click verification/appea
 Deliver changed files, local config/data paths, offline results, start/stop/status/log commands, the browser entry, takeover/release instructions, optional capability status and exact remaining human steps. Distinguish offline validation, running services and confirmed delivery. Do not promise zero-configuration setup or complete live acceptance.
 ```
 
+
+### Optional features in this release
+
+The [live API](LIVE-API.md) uses a separate runtime directory. Proactive contact is disabled in the example configuration. Model IDs and reasoning options must exist on the selected endpoint; M0 and background life/consolidation roles are configured separately. The proposed memory redesign is not implemented in this release.

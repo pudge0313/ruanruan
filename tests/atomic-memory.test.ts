@@ -82,7 +82,8 @@ test('old receipts cannot revive a forgotten fact and one explicit relearning ca
 test('a conflict residue preserves its intensity without resurfacing a forgotten fact in the cause', () => {
   const memory=createMemoryStore('forgotten-conflict'),now=Date.now(),quote='我的具体住址是秘密街道37号';
   memory.remember('private-address',quote,'address-source',now);
-  memory.socialObserve('owner','pressure',quote,{intent:'conflict',effect:'harassment',mode:'reply',userQuote:quote},now);
+  memory.socialObserve('owner','pressure',quote,{intent:'conflict',effect:'harassment',mode:'reply',userQuote:quote,
+    topic:'秘密街道37号',refusal:{messageId:'private-refusal',quote:'别再提秘密街道37号'}},now);
   assert.match(JSON.stringify(memory.relationshipContext('owner',now)),/秘密街道37号/);
   memory.forget('private-address');
   const context=memory.relationshipContext('owner',now);

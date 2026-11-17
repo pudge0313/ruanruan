@@ -65,20 +65,58 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(queue.incident_path(identifier).parent.stat().st_mode & 0o777, 0o700)
         self.assertNotIn('securityNotifications', value['evidence'])
 
-    def test_terminal_cooldown_and_retry_after_window(self):
+    def test_failed_fault_stays_blocked_until_code_changes_and_success_keeps_cooldown(self):
+        project = self.root / 'source'; project.mkdir()
+        source = project / 'fixture.py'; source.write_text('first')
+        self.enterContext(patch.object(queue, 'PROJECT', project))
+        self.enterContext(patch.object(queue, 'REPAIR_SOURCES', ('fixture.py',)))
         with patch.object(queue.time, 'time', return_value=1000):
             identifier = self.enqueue()
             queue.update_incident(identifier, status='failed')
         with patch.object(queue.time, 'time', return_value=1299):
             self.assertIsNone(self.enqueue())
         with patch.object(queue.time, 'time', return_value=1301):
+            self.assertIsNone(self.enqueue())
+        with patch.object(queue.time, 'time', return_value=100000):
+            self.assertIsNone(self.enqueue())
+            source.write_text('second')
             second = self.enqueue()
+            self.assertIsNotNone(second)
             self.assertNotEqual(second, identifier)
             queue.update_incident(second, status='completed')
-        with patch.object(queue.time, 'time', return_value=1360):
+        with patch.object(queue.time, 'time', return_value=100059):
             self.assertIsNone(self.enqueue())
-        with patch.object(queue.time, 'time', return_value=1362):
+        with patch.object(queue.time, 'time', return_value=100061):
             self.assertNotEqual(self.enqueue(), second)
+
+    def test_new_diagnostic_evidence_allows_one_attempt_but_chat_pixel_changes_do_not(self):
+        screen=self.root/'screen.png';screen.write_bytes(b'first screen')
+        def attempt(observations=None):
+            return queue.enqueue_repair('mention','candidate missing',self.settings,screenshot=screen,observations=observations)
+        with patch.object(queue.time,'time',return_value=1000):
+            first=attempt({'ocrItems':[{'text':'hello'}]});queue.update_incident(first,status='failed')
+        with patch.object(queue.time,'time',return_value=1400):
+            screen.write_bytes(b'new message on screen')
+            self.assertIsNone(attempt({'ocrItems':[{'text':'new chat'}],'geometry':{'X':99}}))
+            evidence={'ocrItems':[{'text':'new chat'}],'members':[{'username':'one','name':'小一'}]}
+            second=attempt(evidence);self.assertIsNotNone(second);queue.update_incident(second,status='failed')
+        with patch.object(queue.time,'time',return_value=1800):
+            self.assertIsNone(attempt(evidence))
+            # Switching back to a previously failed basis is also blocked.
+            self.assertIsNone(attempt({'ocrItems':[{'text':'third chat'}]}))
+
+    def test_legacy_failures_and_empty_errors_do_not_restart_models(self):
+        with patch.object(queue.time,'time',return_value=1000):
+            identifier=self.enqueue();queue.update_incident(identifier,status='failed')
+        value=queue.read_incident(identifier);del value['repairBasis']
+        queue.write_json(queue.incident_path(identifier),value)
+        queue.write_json(queue.repair_root()/'fingerprints.json',{value['fingerprint']:identifier})
+        with patch.object(queue.time,'time',return_value=2000):
+            self.assertIsNone(self.enqueue())
+            self.assertEqual(queue.read_incident(identifier)['retryBlockedReason'],'unchanged_repair_basis')
+            self.assertIsNone(self.enqueue(''))
+            self.assertIsNone(self.enqueue('   '))
+        self.assertEqual(len(list((queue.repair_root()/'incidents').glob('*/incident.json'))),1)
 
     def test_mention_incident_preserves_observed_candidates_roster_and_both_screenshots(self):
         before=self.root/'before-source.png';before.write_bytes(b'before fixture')

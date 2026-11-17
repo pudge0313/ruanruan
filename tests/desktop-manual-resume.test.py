@@ -91,5 +91,56 @@ class ManualResumeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'takeover state is invalid'):self.cycle()
         self.assertEqual(self.events,['status','lock'])
 
+    def test_small_window_is_restored_locally_then_fully_checked_before_claiming(self):
+        self.check_error=driver.DesktopLayoutError('too small')
+        def control(action,args):
+            self.assertEqual((action,args),('fit_window',{}))
+            self.events.append('restore-size');self.check_error=None
+        with patch.object(driver,'control',side_effect=control),patch.object(driver,'model_view') as model:
+            self.assertEqual(self.cycle(),0)
+            model.assert_not_called()
+        self.assertEqual(self.events,['status','lock','full-check','restore-size','full-check','next-delivery','deliver'])
+
+    def test_security_notice_never_resizes_or_claims_a_reply(self):
+        self.check_error=driver.DesktopSecurityError('verification required')
+        with patch.object(driver,'control') as control:
+            with self.assertRaises(driver.DesktopSecurityError):self.cycle()
+            control.assert_not_called()
+
+    def test_minimized_window_is_restored_without_a_model_and_checked_before_claim(self):
+        self.check_error=driver.DesktopWindowMinimizedError('minimized')
+        def control(action,args):
+            self.assertEqual((action,args),('restore_window',{}))
+            self.events.append('restore-window');self.check_error=None
+        with patch.object(driver,'control',side_effect=control),patch.object(driver,'model_view') as model:
+            self.assertEqual(self.cycle(),0);model.assert_not_called()
+        self.assertEqual(self.events,['status','lock','full-check','restore-window','full-check','next-delivery','deliver'])
+
+    def test_minimized_recovery_is_bounded_and_a_login_notice_stops_before_claim(self):
+        for remains_minimized in (True,False):
+            self.events.clear();self.health['manualRevision']='old:99'
+            self.check_error=driver.DesktopWindowMinimizedError('minimized')
+            def control(action,args):
+                if not remains_minimized:self.check_error=driver.DesktopSecurityError('login required','logout')
+            with patch.object(driver,'control',side_effect=control) as changed,patch.object(driver,'model_view') as model:
+                expected=driver.DesktopWindowMinimizedError if remains_minimized else driver.DesktopSecurityError
+                with self.assertRaises(expected):self.cycle()
+                changed.assert_called_once_with('restore_window',{});model.assert_not_called()
+            self.assertNotIn('next-delivery',self.events)
+
+    def test_missing_window_does_not_restore_or_claim(self):
+        self.check_error=driver.DesktopWindowUnavailableError('missing')
+        with patch.object(driver,'control') as control:
+            with self.assertRaises(driver.DesktopWindowUnavailableError):self.cycle()
+            control.assert_not_called()
+        self.assertNotIn('next-delivery',self.events)
+
+    def test_layout_restoration_is_bounded_and_does_not_claim_if_still_small(self):
+        self.check_error=driver.DesktopLayoutError('still too small')
+        with patch.object(driver,'control') as control:
+            with self.assertRaises(driver.DesktopLayoutError):self.cycle()
+            control.assert_called_once_with('fit_window',{})
+        self.assertNotIn('next-delivery',self.events)
+
 
 if __name__=='__main__':unittest.main()

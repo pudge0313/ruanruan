@@ -590,6 +590,10 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
       uiBusy: !!db.prepare('SELECT 1 FROM ui_lease').get() }));
   }
   const incomingBatch=(messages:VisibleIncoming[])=>use(db=>{requireReceiving(db);return messages.map(input=>incomingWithDb(input,db));});
-  return { path, incomingBatch, incoming, takeIncoming, finishIncoming, storedIncoming, mediaInfo, requestMedia, mediaRequests, finishMediaRequest, enqueue, getDelivery, claimDelivery, authorizeDelivery, cancelUnsent,
+  function deliveryByClient(clientId:string) { return use(db=>{
+    const row=db.prepare('SELECT * FROM outgoing WHERE account=? AND client=?').get(config.accountId,clientId);
+    return row?decode(row):undefined;
+  }); }
+  return { path, deliveryByClient, incomingBatch, incoming, takeIncoming, finishIncoming, storedIncoming, mediaInfo, requestMedia, mediaRequests, finishMediaRequest, enqueue, getDelivery, claimDelivery, authorizeDelivery, cancelUnsent,
     assertUiAccess, activeDelivery, extendDelivery, receipt, reconcileReceipt, pendingReconciliation, holdSending, observation, observe, pause, resume, status };
 }

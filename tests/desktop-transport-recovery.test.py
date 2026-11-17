@@ -177,7 +177,10 @@ class RecoveryTests(unittest.TestCase):
             first,second,sender,alert=self.run_main(receive,[None])
         self.assertEqual(len(calls),2)
         for reader in (first,second):
-            self.assertEqual(reader.call.call_args.args,('init',{'settings':{'enabled':True},'cursor':{'watermark':42}}))
+            method,args=reader.call.call_args.args
+            self.assertEqual(method,'init');self.assertEqual(args['cursor'],{'watermark':42})
+            self.assertTrue(args['settings']['enabled']);self.assertIsInstance(args['settings']['pauseGroups'],bool)
+            self.assertIsInstance(args['settings']['groupsSince'],int)
         ocr.assert_not_called();alert.assert_not_called()
 
     def test_main_uncertain_send_keeps_receiver_running_and_reaches_next_cycle(self):
@@ -194,10 +197,62 @@ class RecoveryTests(unittest.TestCase):
         reader.selector.register(reader.process.stdout,selectors.EVENT_READ)
         try:
             started=time.monotonic()
-            with self.assertRaisesRegex(TimeoutError,'input timed out'):
+            with self.assertRaisesRegex(driver.ReaderConnectionError,'input timed out'):
                 reader._call('poll',{'large':'x'*1000000},timeout=.05)
             self.assertLess(time.monotonic()-started,1)
+            self.assertTrue(reader.broken)
+            with self.assertRaisesRegex(driver.ReaderConnectionError,'restart required'):
+                reader._call('poll')
         finally:reader.close()
+
+    def test_broken_worker_never_enters_visual_model_recovery(self):
+        error=driver.ReaderConnectionError('Read-only worker stopped')
+        with patch.object(driver,'view',side_effect=error),patch.object(driver,'model_view') as model,\
+             patch.object(driver,'control') as gui,patch.object(driver,'ModelRecovery') as planner:
+            with self.assertRaises(driver.ReaderConnectionError):driver.inspected_view(None,{})
+            with self.assertRaises(driver.ReaderConnectionError):driver._review_failure(None,{},error)
+            with self.assertRaises(driver.ReaderConnectionError):driver.ask_recovery('mention',error,{},'unused')
+        model.assert_not_called();gui.assert_not_called();planner.assert_not_called()
+
+    def test_delivery_reports_unsent_before_propagating_broken_worker(self):
+        error=driver.ReaderConnectionError('Read-only worker stopped')
+        with patch.object(driver,'ensure_owner',side_effect=error),\
+             patch.object(driver,'bridge_call',return_value={}) as bridge,\
+             patch.object(driver,'review_failure') as review,patch.object(driver,'control') as gui:
+            with self.assertRaises(driver.ReaderConnectionError):driver.deliver(None,{'uiLabel':'Group'},self.delivery)
+        receipts=[call.args[1] for call in bridge.call_args_list if call.args[0]=='receipt']
+        self.assertEqual(len(receipts),1);self.assertEqual(receipts[0]['status'],'rejected')
+        review.assert_not_called();gui.assert_not_called()
+
+    def test_idle_scan_is_lightweight_and_never_delays_queued_delivery(self):
+        status={'receivePaused':False,'sendPaused':False,'outgoing':[]}
+        def bridge(action,args):return status if action=='status' else {'delivery':self.delivery}
+        with patch.object(driver,'DATA',self.state),patch.object(driver,'deployment_held',return_value=False),\
+             patch.object(driver,'ui_session',return_value=nullcontext(True)),\
+             patch.object(driver,'bridge_call',side_effect=bridge),\
+             patch.object(driver,'window_geometry',return_value={'WIDTH':880,'HEIGHT':640}) as geometry,\
+             patch.object(driver,'idle_inspected_view') as scan,patch.object(driver,'deliver',return_value=True) as deliver:
+            self.assertEqual(driver.send_cycle(None,{}, {'last':0}),.2)
+            scan.assert_not_called();deliver.assert_not_called()
+            geometry.reset_mock();status['outgoing']=[{'status':'queued','count':1}]
+            self.assertEqual(driver.send_cycle(None,{}, {'last':0}),0)
+            deliver.assert_called_once();geometry.assert_not_called()
+
+    def test_idle_broken_worker_reaches_supervisor_immediately(self):
+        with patch.object(driver,'DATA',self.state),patch.object(driver,'deployment_held',return_value=False),\
+             patch.object(driver,'ui_session',return_value=nullcontext(True)),\
+             patch.object(driver,'bridge_call',return_value={'receivePaused':False,'sendPaused':False,'outgoing':[]}),\
+             patch.object(driver,'window_geometry',side_effect=driver.DesktopWindowMinimizedError('minimized')),\
+             patch.object(driver,'idle_inspected_view',side_effect=driver.ReaderConnectionError('worker stopped')),\
+             patch.object(driver,'review_failure') as review:
+            with self.assertRaises(driver.ReaderConnectionError):driver.send_cycle(None,{}, {'last':0})
+        review.assert_not_called()
+
+    def test_supervisor_rebuilds_vision_without_stopping_receiver(self):
+        receive=Mock()
+        first,second,sender,alert=self.run_main(receive,[driver.ReaderConnectionError('vision stopped'),None])
+        self.assertEqual(receive.call_count,1);self.assertEqual(sender.call_count,2)
+        second.call.assert_not_called();alert.assert_not_called()
 
     def test_broken_bridge_is_discarded_without_replaying_failed_mutation(self):
         bad=Mock();bad.call.side_effect=RuntimeError('response lost')

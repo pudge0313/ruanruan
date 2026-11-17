@@ -24,6 +24,15 @@ export function retainDeliveryContext(session:Session,confirmedTexts:string[]) {
   // A separate generation failure can still require rotation.
 }
 
+export function retainSupersededContext(session:Session,result:CodexRunResult) {
+  if(!session.threadId || session.threadId!==result.threadId || result.error
+    || result.commands.length || result.fileChanges.length)return false;
+  session.threadFeedback={threadId:session.threadId,
+    reviewed:{characterUpdate:null,crossDeliveries:[]},delivery:{status:'incomplete',confirmedTexts:[]}};
+  session.rotateBeforeNext=false;
+  return true;
+}
+
 export function conversationThreadTitle(options:CodexRunOptions) {
   const c=options.conversation;if(!c)return;
   const channel=c.accountId.startsWith('qq-')?'QQ':'微信';

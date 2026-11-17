@@ -6,7 +6,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-WorkingDirectory=/ABSOLUTE/PATH/TO/ruanruan/desktop
+WorkingDirectory=/PATH/TO/ruanruan/desktop
 ExecStart=/usr/bin/python3 database_operator.py
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 UMask=0077

@@ -159,8 +159,12 @@ class Reader:
         self._route_signature = None
         self._routes_by_username = {}
         self._roster_observed_at = 0
+        self.pause_groups = False
+        self.groups_since = 0
 
     def initialize(self, settings, cursor=None):
+        self.pause_groups=bool(settings.get('pauseGroups',False))
+        self.groups_since=max(int((cursor or {}).get('groupsSince',0)),int(settings.get('groupsSince',0)))
         account_dir = settings['accountDirectory']
         if not re.fullmatch(r'[A-Za-z0-9_]+', account_dir):
             raise ValueError('Invalid account directory')
@@ -207,8 +211,10 @@ class Reader:
         baseline=[]
         for chat in self.chats.values():
             if chat.is_chatroom and chat.username not in self.context_rooms:
+                if self.pause_groups:continue
                 rows=self.db.get_messages_by_username(chat.username,count=40,order='desc')
                 for row in reversed(rows):
+                    if self.groups_since and int(row[5] or 0)<self.groups_since:continue
                     # A room discovered during polling may not have a context
                     # seed yet. Its persisted watermark still distinguishes old
                     # history from messages arriving while the reader restarted.
@@ -230,6 +236,7 @@ class Reader:
         now=time.monotonic();wall=time.time()
         return {'version': 2, 'binding': self.binding(), 'since': self.since,
                 'multiSince': self.multi_since, 'watermarks': self.watermarks, 'contextRooms':list(getattr(self,'context_rooms',set())),
+                'groupsSince':self.groups_since,
                 'pendingMedia':{source:{'attempts':pending['attempts'],'baseline':pending.get('baseline',False),
                     'nextAt':wall+max(0,pending['next']-now)} for source,pending in self.pending_media.items()}}
 
@@ -454,23 +461,30 @@ class Reader:
         parts=source.split(':')
         if len(parts)!=5 or parts[:2]!=['db',self.settings['accountDirectory']] or parts[2] not in self.chats:
             raise ValueError('Unknown media conversation')
+        if self.pause_groups and self.chats[parts[2]].is_chatroom:return None
         row=self.find_message(parts[2],local_id=parts[4],shard=parts[3])
         event=self.make_event(row,self.chats[parts[2]],True,decode_media=True) if row else None
         if event and not self.has_pending_media(event):self.pending_media.pop(source,None)
         return event
 
-    def poll(self):
+    def poll(self, pauseGroups=False, groupsSince=None):
         events = []
+        self.pause_groups=bool(pauseGroups)
+        if groupsSince is not None:self.groups_since=max(self.groups_since,int(groupsSince))
         self.refresh_routes()
         for chat in self.chats.values():
+            if chat.is_chatroom and self.pause_groups:continue
             for path, table in self.shards(chat.username):
                 key = self.watermark_key(chat.username, path)
                 last = int(self.watermarks.get(key, 0))
-                if self.db._max_local_id(path, table) < last:
+                maximum=self.db._max_local_id(path, table)
+                if maximum < last:
                     raise RuntimeError('Message sequence reset; inspect before importing history')
                 sql = (f'select {self.db._message_column_sql()} from {self.db._q(table)} '
-                       'where local_id > ? order by local_id asc limit 100')
-                for raw in self.db.execute_query(path, sql, (last,)):
+                       'where local_id > ?'+(' and create_time >= ?' if chat.is_chatroom and self.groups_since else '')+' order by local_id asc limit 100')
+                args=(last,self.groups_since) if chat.is_chatroom and self.groups_since else (last,)
+                rows=list(self.db.execute_query(path, sql, args))
+                for raw in rows:
                     row = self.db._normalize_message_row(raw, path)
                     self.watermarks[key] = int(row[0])
                     since=self.since if chat.username==self.owner.username else self.multi_since
@@ -478,14 +492,18 @@ class Reader:
                     event=self.make_event(row,chat)
                     if event:
                         events.append(event)
+                if chat.is_chatroom and self.groups_since and len(rows)<100:
+                    self.watermarks[key]=max(int(self.watermarks.get(key,0)),maximum)
         events.sort(key=lambda e:(e['database']['createdAt'],e['database']['conversationUsername'],e['database']['shard'],e['database']['localId']))
         return {'events': events, 'cursor': self.cursor(), 'routes': list(self.routes.values())}
 
     def poll_media(self):
         # One item per RPC lets the caller schedule send confirmation before the
         # next decode. New messages precede old baseline media; no input is lost.
+        if self.pause_groups:
+            self.pending_media={source:pending for source,pending in self.pending_media.items() if not source.split(':')[2].endswith('@chatroom')}
         due=[(source,pending) for source,pending in self.pending_media.items()
-             if pending['next']<=time.monotonic()]
+             if pending['next']<=time.monotonic() and not (self.pause_groups and source.split(':')[2].endswith('@chatroom'))]
         if not due:return {'events':[],'cursor':self.cursor()}
         source,pending=min(due,key=lambda item:(item[1].get('baseline',False),item[1]['next']))
         try:
@@ -784,7 +802,7 @@ class Reader:
         if method == 'ocr': return self.recognize(**args)
         if method in ('blank','green'): return self.pixels(**args)
         if not self.db: raise RuntimeError('Reader not initialized')
-        if method == 'poll': return self.poll()
+        if method == 'poll': return self.poll(**args)
         if method == 'poll-media': return self.poll_media()
         if method == 'routes':
             self.refresh_routes()

@@ -1,13 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync, symlinkSync, renameSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Session } from '../src/session.js';
 const root = mkdtempSync(join(tmpdir(), 'editable-prompts-'));
 process.env.WCB_DATA_DIR = root;
 const { loadPersonaSnapshot, loadCharacterBackground, DEFAULT_PROMPT_DIRECTORY } = await import('../src/persona.js');
-const { CHARACTER_PERSPECTIVE_CONTRACT, CHARACTER_VOICE_CONTRACT, CHARACTER_SCENE_CONTRACT } = await import('../src/companion-profile.js');
 const { assembleEntryPrompt } = await import('../src/prompt.js');
 const { createMemoryStore } = await import('../src/memory.js');
 const { runConversationTurn } = await import('../src/chat-retry.js');
@@ -49,6 +48,67 @@ test('editing either file is picked up, and incomplete editable layouts do not s
   rmSync(join(dir, 'REVIEW.md')); assert.throws(() => loadPersonaSnapshot(true, dir), /ENOENT/);
 });
 
+test('edition bundles switch the complete generation/review pair and retain the core feature version', () => {
+  const dir = fixture();
+  for (const edition of ['V1', 'V2']) {
+    const folder = join(dir, 'versions', edition); mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, 'VERSION.json'), JSON.stringify({ edition }));
+    writeFileSync(join(folder, 'GENERATE.md'), `生成${edition}\n\n## 固定背景\n背景${edition}`);
+    writeFileSync(join(folder, 'REVIEW.md'), `审稿${edition}`);
+  }
+  function select(edition: string) {
+    symlinkSync(join('versions', edition), join(dir, 'next'), 'dir'); renameSync(join(dir, 'next'), join(dir, 'prompt-bundle'));
+  }
+  select('V1'); const old = loadPersonaSnapshot(true, dir)!;
+  select('V2'); const current = loadPersonaSnapshot(true, dir)!;
+  assert.equal(old.edition, 'V1'); assert.equal(old.reviewInstructions, '审稿V1');
+  assert.equal(current.edition, 'V2'); assert.equal(current.version, 'ruanruan-core-v6');
+  assert.equal(current.reviewInstructions, '审稿V2'); assert.notEqual(current.fingerprint, old.fingerprint);
+  assert.equal(loadCharacterBackground(dir), '背景V2');
+  select('V1'); assert.equal(loadPersonaSnapshot(true, dir)!.fingerprint, old.fingerprint);
+  writeFileSync(join(dir, 'versions/V1/REVIEW.md'), '');
+  assert.throws(() => loadPersonaSnapshot(true, dir), /提示词文件为空/, 'an incomplete bundle must not fall back to loose editable files');
+});
+
+test('V1 to V2 to V1 uses matching prompts on resumed turns and freezes the review policy of an in-flight turn', async () => {
+  const dir = fixture();
+  for (const edition of ['V1', 'V2']) {
+    const folder = join(dir, 'versions', edition); mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, 'VERSION.json'), JSON.stringify({ edition }));
+    for (const name of ['GENERATE.md', 'REVIEW.md'])
+      writeFileSync(join(folder, name), readFileSync(join(DEFAULT_PROMPT_DIRECTORY, 'versions', edition, name)));
+  }
+  function select(edition: string) {
+    symlinkSync(join('versions', edition), join(dir, 'next'), 'dir'); renameSync(join(dir, 'next'), join(dir, 'prompt-bundle'));
+  }
+  const memory = createMemoryStore('edition-turns', dir);
+  const session: Session = { state: 'idle', workingDirectory: dir, memoryVersion: 1, companionVersion: 6 };
+  for (const [index, edition] of ['V1', 'V2', 'V1'].entries()) {
+    select(edition); const persona = loadPersonaSnapshot(true, dir)!;
+    const entry = assembleEntryPrompt(persona, { kind: 'manual', reason: 'fixture', options: {} }, [], true);
+    let generationCalls = 0, reviewCalls = 0;
+    const result = await runConversationTurn({ ...entry, personaContext: persona, cwd: dir, mode: 'plan', profile: 'companion', prompt: '今天有点累' },
+      session, memory, () => {}, async call => {
+        if (call.profile === 'companion') {
+          generationCalls++; assert.ok(call.developerInstructions!.startsWith(persona.instructions));
+          assert.equal(call.injectDeveloperInstructionsOnResume, index > 0);
+          if (edition === 'V2') {
+            assert.match(call.developerInstructions!, /spoken need/);
+            assert.match(call.developerInstructions!, /unspoken need/);
+            assert.match(call.developerInstructions!, /体力决定的投入/);
+          }
+          select(edition === 'V1' ? 'V2' : 'V1');
+          return { ...response('那你先歇会儿。\n<<<RUANRUAN_STATE>>>{}'), threadId: 'same-real-conversation' };
+        }
+        reviewCalls++; assert.equal(call.developerInstructions, persona.reviewInstructions);
+        return response('{"verdict":"pass","issues":[]}');
+      });
+    assert.ok(hasCharacterApproval(result)); assert.equal(session.threadId, 'same-real-conversation');
+    assert.deepEqual([generationCalls, reviewCalls], [1, 1], 'versioning does not add an analysis model');
+  }
+  assert.equal(memory.load().notes.length, 0);
+});
+
 test('generation and review use their own current file on consecutive turns without changing the memory flow', async () => {
   const dir = fixture(), memory = createMemoryStore('editable', dir);
   const session: Session = { state: 'idle', workingDirectory: dir, memoryVersion: 1, companionVersion: 6 };
@@ -70,7 +130,8 @@ test('generation and review use their own current file on consecutive turns with
         }
         reviews++; assert.equal(call.developerInstructions, persona.reviewInstructions);
         const data = JSON.parse(call.prompt.slice(call.prompt.indexOf('\n') + 1, call.prompt.lastIndexOf('\n')));
-        assert.equal(data.context.characterFacts, persona.characterFacts); assert.equal(data.context.persona, undefined);
+        assert.equal(data.factBasis.background, persona.characterFacts);
+        assert.equal(data.context.characterFacts,undefined); assert.equal(data.context.persona, undefined);
         return response('{"verdict":"pass","issues":[]}');
       });
     assert.ok(hasCharacterApproval(result)); assert.equal(session.threadId, 'existing-character-thread');
@@ -105,11 +166,11 @@ test('numbered character headings keep facts separate from dialogue rules and ex
   assert.match(entry.developerInstructions, /imageRequestId=requestId/);
 });
 
-test('the deployed prompt keeps the perspective, voice and scene sections available to existing callers', () => {
+test('the current persona retains perspective, group voice and scene tool guidance', () => {
   const persona = loadPersonaSnapshot(true, DEFAULT_PROMPT_DIRECTORY)!;
-  assert.match(CHARACTER_PERSPECTIVE_CONTRACT, /视角锁定/);
-  assert.match(CHARACTER_VOICE_CONTRACT, /群聊/);
-  assert.match(CHARACTER_SCENE_CONTRACT, /character_scene/);
+  assert.match(persona.instructions, /视角锁定/);
+  assert.match(persona.instructions, /群聊/);
+  assert.match(persona.instructions, /character_scene/);
   assert.match(persona.characterFacts!, /月薪6000元/);
   assert.doesNotMatch(persona.characterFacts!, /<<<RUANRUAN_STATE>>>|我看你才像AI/);
 });
@@ -147,11 +208,13 @@ test('new and resumed turns read fresh shared life metrics and the current perso
           assert.equal(world.resources.energy, expected.energy);
           assert.deepEqual(current.interaction.relationship, expectedRelationship);
           worlds.push(world);
-          return { ...response('嗯\n<<<RUANRUAN_STATE>>>{}'), threadId: 'mocked-metrics-thread' };
+          return { ...response(`体力${expected.energy}，余额${expected.finance.cash}元。\n<<<RUANRUAN_STATE>>>{}`), threadId: 'mocked-metrics-thread' };
         }
-        const context = JSON.parse(call.prompt.slice(call.prompt.indexOf('\n') + 1, call.prompt.lastIndexOf('\n'))).context;
-        assert.deepEqual(context.facts.state.life.metrics, expected);
-        assert.deepEqual(context.facts.state.interaction.relationship, expectedRelationship);
+        const data = JSON.parse(call.prompt.slice(call.prompt.indexOf('\n') + 1, call.prompt.lastIndexOf('\n'))),context=data.context;
+        assert.deepEqual(data.factBasis.life.finance, expected.finance);
+        assert.equal(data.factBasis.life.energy, expected.energy);
+        assert.equal(context.facts.state.life,undefined);
+        assert.equal(context.facts.state.interaction,undefined,'review does not re-evaluate relationship style');
         assert.equal(context.metrics, undefined, 'normal review reuses the actor snapshot instead of reading it twice');
         return response('{"verdict":"pass","issues":[]}');
       });

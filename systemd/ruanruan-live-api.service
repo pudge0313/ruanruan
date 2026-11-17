@@ -1,0 +1,21 @@
+[Unit]
+Description=Ruanruan live conversation API
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/PATH/TO/ruanruan
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=TZ=Asia/Shanghai
+Environment=WCB_DATA_DIR=/HOME/OF/DEPLOY_USER/.wechat-codex-desktop/app
+Environment=RUANRUAN_LIVE_DATA=/HOME/OF/DEPLOY_USER/.ruanruan-live
+Environment=WCB_CODEX_RUNTIME_SOCKET=/HOME/OF/DEPLOY_USER/.wechat-codex-desktop/app/codex-runtime.sock
+ExecStart=/usr/bin/node --max-old-space-size=192 /PATH/TO/ruanruan/dist-live/src/live/server.js
+UMask=0077
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

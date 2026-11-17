@@ -68,8 +68,15 @@ def export_day(day,roots):
             if kind=='update':continue
             provider=result.get('llmProvider') or options.get('llmProvider') or result.get('generationProvider') or 'codex'
             detail=result.get('usageDetails') or {};at=status.get('updatedAt',job.get('createdAt'))
-            add(str(root.resolve())+':job:'+job_id,at,stage,job_id,provider,result.get('providerModel') or options.get('model'),
-                result,status.get('state'),folder/'status.json',detail.get('raw'),detail.get('scope'))
+            if not result.get('generationSkipped'):
+                add(str(root.resolve())+':job:'+job_id,at,stage,job_id,provider,result.get('providerModel') or options.get('model'),
+                    result,status.get('state'),folder/'status.json',detail.get('raw'),detail.get('scope'))
+            decision=result.get('replyDecision')
+            if isinstance(decision,dict):
+                details=decision.get('usageDetails') or {}
+                add(str(root.resolve())+':reply-decision:'+job_id,decision.get('at',at),'reply_decision',job_id,
+                    decision.get('provider'),decision.get('model'),decision,decision.get('status'),folder/'status.json',
+                    details.get('raw'),details.get('scope'))
             review=result.get('characterReview') or {}
             if review.get('usageCalls'):
                 for i,call in enumerate(review['usageCalls']):

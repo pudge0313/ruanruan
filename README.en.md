@@ -1,4 +1,4 @@
-# Ruanruan V1.0.0
+# Ruanruan V1.1.0
 
 [简体中文](README.md) | **English**
 
@@ -10,6 +10,8 @@ The goal is consistent identity, facts, relationships and behavior across repeat
 
 [Features](#core-features) · [Examples](#conversation-examples) · [Models](#model-integration-and-recommendations) · [Deployment](#quick-start-and-deployment) · [Technical design](#technical-design)
 
+**Current source snapshot: V1.1.0 (2026-11-17).** [Validation: eight regression tests remain failing](docs/VALIDATION-1.1.0.md). [Changes](docs/CHANGELOG.en.md) · [Database architecture and empty-state deployment](docs/DATABASE.en.md) · [Live API](docs/LIVE-API.md). Software and persona versions are separate; the active persona remains V2. Only schema and initialization code are shipped, without runtime databases, conversation records or precomputed vectors.
+
 ## Core features
 
 - **Official-client transport:** Read-only incremental database intake and GUI sending, without Hook injection or an unofficial message-sending protocol. New outgoing records confirm delivery.
@@ -20,6 +22,9 @@ The goal is consistent identity, facts, relationships and behavior across repeat
 - **Takeover and recovery:** Browser interaction holds the shared UI lock. Durable queues, receipts, supervision and backups support recovery; uncertain sends retain evidence for inspection.
 
 > **Operating boundary:** Automating the real client still carries WeChat account-restriction risk. This project is for engineering research; use a test account and comply with applicable platform terms.
+
+- **Sleep and life rhythm:** Checks every 15 minutes while awake and two hours while asleep; group intake pauses during sleep, and private chat uses a multiple-message wake threshold.
+- **Separate live interface:** POST /v1/chat reuses the persona with viewer identity, idle speech and playback feedback; live memories remain separate from private WeChat context.
 
 ## Conversation examples
 
@@ -126,37 +131,49 @@ Purple nodes involve remote model requests; blue nodes run locally. **The local 
 
 ```mermaid
 flowchart TD
-    A["Someone messages Ruanruan"] --> B["Official client receives → read-only incremental DB intake"]
-    B --> C{"Identity, group participation and current state"}
-    C -->|Not participating| D["Save public context and wait for another trigger"]
-    C -->|Process| E["Batch same-speaker input → audio/images → memory and life context"]
-    E -.-> ASR["Conditional: remote ASR"]
-    E -.-> EMB["Conditional: query embedding"]
-    E --> M1["M1 generation: reaction, draft and tools"]
-    M1 --> F{"New unincorporated input from the same person?"}
-    F -->|Yes: continue with complete input| E
-    F -->|No| M2["M2 independent review: facts, scope, persona and action evidence"]
-    M2 -->|Request failed| H["Retain task without delivering candidate"]
-    M2 -->|New same-person input| E
-    M2 -->|Revision needed, no new input| M3["M3 revision"]
-    M3 --> M2R["M2 re-review"]
-    M2 -->|Approved, no new input| G{"Candidate still current and character chooses to speak?"}
-    M2R -->|Approved| G
-    M2R -->|Failed| H
-    G -->|Quiet or stale| D
-    G -->|Speak| I["Durable queue → UI lock → target and composer verification"]
-    I --> J["GUI send → confirm new outgoing DB record"]
-    J -->|Confirmed| K["Record delivery and commit corresponding state/media ledger"]
-    J -->|Unconfirmed| L["Hold and inspect; no blind resend"]
-    K -.-> BG["Conditional background calls: consolidation, indexing and image generation"]
-    TICK["Independent local life heartbeat and settlement"] -.-> LIFE["Remote life decision when timing and quota allow"]
+    IN["Official WeChat receives message"] --> READ["Read-only incremental intake: identities, source IDs and durable cursors"]
+    READ --> GATE{"Private/group participation conditions"}
+    GATE -->|Participating| BATCH["Ambient group batches: 15 seconds; direct interaction: two-second quiet window"]
+    GATE -->|Not participating| ROOM["Save public group context; periodically check new records"]
+    ROOM -.-> GATE
+    BATCH --> DIRECT{"Host-confirmed private chat, native mention or quote?"}
+    DIRECT -->|Yes| CONTEXT["Current identity, context, memory, life and media"]
+    DIRECT -->|No| M0["Remote M0: API participation decision"]
+    M0 -->|Reply| CONTEXT
+    M0 -->|Quiet| QUIET
+    M0 -->|Failed| RETAIN
+    CONTEXT --> M1["Remote M1: character generation"]
+    M1 --> SPEAK{"Text or an action to deliver?"}
+    SPEAK -->|No: local quiet validation| QUIET
+    SPEAK -->|Yes| FRESH{"New unincorporated input from the same person?"}
+    FRESH -->|Yes| BATCH
+    FRESH -->|No| SIMPLE{"Simple social exchange without updates or actions?"}
+    SIMPLE -->|Yes| DECIDE
+    SIMPLE -->|No| M2["Remote M2: dedicated API fact review"]
+    M2 --> REVIEW{"Review outcome"}
+    REVIEW -->|Needs revision| M3["Remote M3: revision"]
+    M3 --> M2B["Remote M2: re-review"]
+    M2B --> CHECK{"Approved?"}
+    CHECK -->|No| RETAIN["Retain failed task without delivering candidate"]
+    CHECK -->|Yes| DECIDE
+    REVIEW -->|Approved| DECIDE{"Still current and chooses to speak?"}
+    REVIEW -->|Request failed| RETAIN
+    DECIDE -->|No| QUIET["Remain quiet or continue new input"]
+    DECIDE -->|Yes| OUT["Durable outgoing queue and send lease"]
+    OUT --> UI["UI lock, safety/target checks, native mention, paste and local OCR"]
+    UI --> SEND["Send once through the client"]
+    SEND --> RECEIPT{"New outgoing record matches target, text/media, mentions and server ID?"}
+    RECEIPT -->|Yes| DONE["Persist sent receipt and actual delivery"]
+    RECEIPT -->|Unconfirmed| HOLD["Hold and inspect; do not automatically resend"]
     classDef remote fill:#f3e8ff,stroke:#7e22ce,color:#3b0764,stroke-width:2px;
     classDef local fill:#eff6ff,stroke:#2563eb,color:#172554;
-    class M1,M2,M3,M2R,ASR,EMB,BG,LIFE remote;
-    class A,B,C,D,E,F,G,H,I,J,K,L,TICK local;
+    classDef held fill:#fff7ed,stroke:#c2410c,color:#7c2d12;
+    class M0,M1,M2,M3,M2B remote;
+    class IN,READ,GATE,BATCH,DIRECT,ROOM,CONTEXT,SPEAK,FRESH,SIMPLE,REVIEW,CHECK,DECIDE,QUIET,OUT,UI,SEND,RECEIPT,DONE local;
+    class RETAIN,HOLD held;
 ```
 
-A speaking turn normally has **M1 generation and M2 review**. A text revision adds **M3 and another M2 review**. Tool round trips, transient retries and multimodal branches can add requests; two stages do not guarantee exactly two HTTP requests. Choosing silence may also follow generation and review.
+Explicit interactions may bypass M0; ambient group chat retains its participation decision. M1 quiet decisions finish locally. Limited simple social exchanges can bypass M2; other text receives fact review. Revision adds M3 and re-review. Tool, media and background branches make the request count variable.
 
 | Stage | Remote model? | Trigger |
 | --- | --- | --- |
@@ -192,7 +209,7 @@ Wanting, planning and completing are separate meanings. Schedules, balances and 
 
 #### 3.5 Generation and review have different responsibilities
 
-Generation produces the reaction; review checks facts, persona consistency, scope and action evidence. Review should not rewrite every line into generic assistant language. When dialogue is valid and only internal state is wrong, state can be corrected alone. Text changes use one revision and re-review. Failed review retains the task instead of inserting internal errors into character dialogue.
+Generation owns emotions, relationship attitudes, wording and the decision to speak. Review checks explicit factual contradictions, record attribution and actual actions. Missing records, ordinary memory mistakes and casual relationship labels do not trigger a rewrite. A rejection must cite the candidate text and a conflicting fact available in the current turn. Invalid bookkeeping corrections are discarded without suppressing valid speech; destination and execution checks remain in place. Memory supplies helpful context rather than permission to speak.
 
 | Failure pattern | Current mechanism |
 | --- | --- |
@@ -323,21 +340,21 @@ End-to-end latency consists of `intake/batching + context preparation + generati
 | Same-speaker two-second quiet window | Combine consecutive input and reduce stale/repeated generations, with a short added wait |
 | New-input checks | Reject stale candidates after generation and initial review |
 | Session reuse per person/group | Reduce repeated initialization and preserve continuity; history still costs input tokens |
-| Separate role models | Example M1/M2: `gpt-6-sol / low`; M3: `gpt-6.1-sol / medium`; all use `serviceTier=default`, with Fast disabled |
+| Separate role models | Current M1/M2/M3 example: gpt-6-luna / none / fast; M0 and background roles are configured separately |
 | Memory budgets, caching and fallback | Small fact/note selections, query-vector cache, short timeout and lexical fallback; no model reranker |
 | Existing local media first | Local search, matching and ledgers; existing assets can avoid image generation |
 | Asynchronous consolidation, indexing, life and generation | Move eligible work off the foreground path using new-content and idle conditions |
 | Local OCR and bounded recovery | Routine GUI checks stay local; visual models run only for eligible faults |
 | OCR crops and caches | Changed-region recognition for native mentions, narrow title/send-button regions, pixel/dimension/base-frame caches and reusable idle safety checks |
 
-Disabling Fast is a configuration decision, not a claim that Fast never helps. Outdated temporary benchmarks are not published as product metrics.
+Fast is a configurable service tier; its latency benefit depends on the endpoint and load. Temporary measurements are not published as product guarantees.
 
 #### 6.2 Proposed next steps, not yet implemented
 
 1. **Measure per-stage p50/p95 first.** Track queueing, generation, tools, review, UI and receipts separately for text, images, speech and revision.
 2. **Evaluate batching windows by scenario.** Retain batching for consecutive messages and test shorter waits for complete short input, measuring stale replies as well as speed.
 3. **Measure existing OCR optimizations.** Compare cache hits, local crops, full safety checks and cold starts before removing more work; retain final identity, mention and receipt checks.
-4. **Introduce a whole-turn deadline.** Share remaining time across tools and retries, retaining timed-out tasks and preventing late delivery; current stage budgets are not an end-to-end deadline.
+4. **Break down memory retrieval.** Measure preparation, query Embedding, local search and context assembly before changing retrieval or maintenance paths.
 5. **Tune context under quality constraints.** Replay history to measure recall and false memories before changing chunks, candidate counts or prompts. Keep review and identity checks.
 
 These are proposals for validation, not completed features. Reducing repeated requests and wasted work takes priority over more quota or hardware.
@@ -371,3 +388,7 @@ Evaluate persona consistency, evidence behind facts, privacy scope, media releva
 ## Credits and license
 
 Evolved from [DrDavidDa/WeChatCodex](https://github.com/DrDavidDa/WeChatCodex), retaining its author attribution and [MIT License](LICENSE). The reader integration uses [ChisBread/wechat-ai](https://github.com/ChisBread/wechat-ai); see [UPSTREAM.txt](desktop/db-worker/UPSTREAM.txt). Optional fishing knowledge retains its [source and license](third_party/bigfish/SOURCE.md). Deployers provide appropriately licensed character assets and model services; the source-code license does not grant rights to private media or third-party services.
+
+## Current limits and planned memory work
+
+V1.1.0 retains the current SQLite + FTS5 + sqlite-vec implementation. Separate importance/strength/validity, cross-day event alignment, selective forgetting and cross-event summary redesign are plans, not shipped capabilities. Proactive contact is opt-in and remains an experimental first version; see [release notes](docs/CHANGELOG.en.md).

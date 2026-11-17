@@ -7,6 +7,7 @@ import { rankMemories, redactForgotten } from './memory-recall.js';
 import { memoryFtsQuery, memorySearchTerms } from './memory-tokenizer.js';
 import type { ForgottenFact } from './memory-facts.js';
 import { filterRoomMessagesForMemoryReset } from './person-memory-reset.js';
+import { databaseSourceId } from './desktop/database-proof.js';
 
 export type ConversationProfile = 'companion' | 'work' | 'control';
 export interface ConversationMessage {
@@ -24,7 +25,13 @@ export function isLongTermMemorySource(message: Pick<ConversationMessage, 'paylo
 // credentials are not conversation content and must never enter model context.
 function publicPayload(value: unknown): unknown {
   if(value&&typeof value==='object'&&'accountDirectory' in value&&'serverId' in value) {
-    const proof=value as any;return {serverId:proof.serverId,createdAt:proof.createdAt,messageType:proof.messageType,conversationUsername:proof.conversationUsername};
+    const proof=value as any;
+    const sourceHash=typeof proof.accountDirectory==='string'&&typeof proof.shard==='string'&&Number.isInteger(proof.localId)
+      &&typeof(proof.conversationUsername??proof.ownerUsername)==='string'
+      ?createHash('sha256').update(databaseSourceId(proof)).digest('hex'):undefined;
+    return {serverId:proof.serverId,createdAt:proof.createdAt,messageType:proof.messageType,conversationUsername:proof.conversationUsername,
+      sourceHash,atUsernames:Array.isArray(proof.atUsernames)?proof.atUsernames.filter((id:unknown)=>typeof id==='string'):undefined,
+      displayText:typeof proof.displayText==='string'?proof.displayText:undefined};
   }
   if (Array.isArray(value)) return value.map(publicPayload);
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value)
@@ -159,6 +166,19 @@ export function createConversationStore(accountId: string, peerId: string, direc
     return use(db => ids.map(id => db.prepare(`SELECT ${projection} FROM messages WHERE id=?`).get(id))
       .filter(Boolean).map(decode).sort((a, b) => a.seq - b.seq));
   }
+  function bySourceId(id: string): ConversationMessage | undefined {
+    const exact = byIds([id])[0];
+    if (exact || !id.startsWith('db:')) return exact;
+    // Public room context uses native database IDs; the delivery journal uses
+    // client IDs. Resolve the alias through the confirmed receipt, not text.
+    return use(db => {
+      const row=db.prepare(`SELECT ${projection} FROM messages WHERE direction='out'
+        AND json_extract(payload,'$.desktop_receipt.database.sourceHash') = ?
+        AND COALESCE(json_extract(payload,'$.desktop_receipt.database.serverId'),'0') NOT IN ('','0')
+        ORDER BY seq DESC LIMIT 1`).get(createHash('sha256').update(id).digest('hex'));
+      return row ? decode(row) : undefined;
+    });
+  }
   function annotateMedia(id: string, metadata: Record<string, unknown>) {
     return use(db => {
       const row = db.prepare("SELECT payload FROM messages WHERE id=? AND direction='out'").get(id);
@@ -244,5 +264,5 @@ export function createConversationStore(accountId: string, peerId: string, direc
     });
     return rankMemories(rows.map(row => ({ ...row, kind: 'message' })), query).slice(0, 5);
   }
-  return { path, record, setProfile, sourceRevision, markSeen, recent, latestSequence, since, byIds, annotateMedia, annotateReceivedMedia,recentMedia, prepare, search };
+  return { path, record, setProfile, sourceRevision, markSeen, recent, latestSequence, since, byIds, bySourceId, annotateMedia, annotateReceivedMedia,recentMedia, prepare, search };
 }

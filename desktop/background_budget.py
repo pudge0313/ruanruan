@@ -1,10 +1,11 @@
 """One memory-heavy background job at a time, with foreground admission priority."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import json
 import os
 from pathlib import Path
 import subprocess
+import sqlite3
 import sys
 import time
 import uuid
@@ -22,8 +23,33 @@ def budget_paths():
 def foreground_busy(roots, now=None):
     now = time.time() * 1000 if now is None else now
     for root in roots:
+        try:
+            lease = json.loads((root / "proactive-active.json").read_text())
+            if lease.get("until", 0) > now and isinstance(lease.get("pid"), int) and lease["pid"] > 0:
+                os.kill(lease["pid"], 0)
+                return True
+        except (OSError, ValueError, TypeError):
+            pass
+        # Generation has already finished when its reply reaches the GUI.
+        # Keep background workers out of that send/receipt phase as well.
+        config = root.parent / 'bridge.json'
+        if config.is_file():
+            try:
+                settings = json.loads(config.read_text())
+                channel = Path(settings['queueDirectory']) / 'channel.sqlite3'
+                if channel.is_file():
+                    with closing(sqlite3.connect(channel.resolve().as_uri() + '?mode=ro', uri=True, timeout=.05)) as db:
+                        if db.execute('SELECT 1 FROM ui_lease WHERE expires>? LIMIT 1', (now,)).fetchone(): return True
+                        if db.execute("SELECT 1 FROM outgoing WHERE status IN ('queued','claimed','ready') LIMIT 1").fetchone(): return True
+                        if db.execute("SELECT 1 FROM incoming WHERE status IN ('pending','processing') LIMIT 1").fetchone(): return True
+            except sqlite3.Error:
+                # A short writer lock should give the chat its turn, too.
+                return True
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
         for status in (root / 'jobs').glob('*/status.json'):
             try:
+                if now - status.stat().st_mtime * 1000 > 120_000: continue
                 value = json.loads(status.read_text())
                 if value.get('state') not in ('pending', 'running') or now - value.get('updatedAt', 0) > 120_000: continue
                 job = json.loads((status.parent / 'job.json').read_text())

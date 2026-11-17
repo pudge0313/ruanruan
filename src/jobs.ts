@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, existsSync, writeFileSync, renameSync } from 'node:fs';
+import { mkdirSync, readFileSync, existsSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import { DATA_DIR } from './constants.js';
 import type { CodexRunOptions, CodexRunResult } from './codex/bridge.js';
 import type { Session } from './session.js';
@@ -64,6 +64,18 @@ export function jobDir(id: string): string {
   return join(JOBS_DIR, id);
 }
 export function readJob(id: string): Job { return JSON.parse(readFileSync(join(jobDir(id), 'job.json'), 'utf8')); }
+export function requestUiPreflight(job: Pick<Job, 'id' | 'accountId' | 'kind' | 'options'>, now = Date.now()): void {
+  if (job.kind !== 'codex' || job.options?.profile !== 'companion') return;
+  jobDir(job.id); // Validate before using an identifier as a filename.
+  const folder = join(DATA_DIR, 'ui-preflight');
+  mkdirSync(folder, {recursive: true, mode: 0o700});
+  atomicWrite(join(folder, `${job.id}.json`), {schemaVersion: 1, jobId: job.id,
+    accountId: job.accountId, requestedAt: now, expiresAt: now + 20_000});
+}
+export function clearUiPreflight(id: string): void {
+  jobDir(id);
+  rmSync(join(DATA_DIR, 'ui-preflight', `${id}.json`), {force: true});
+}
 export function sessionJobId(session: Session, workOnly = false): string | undefined {
   for (const id of [session.activeJobId, session.workJobId, session.lastJobId, session.lastWorkJobId]) {
     if (!id) continue;
@@ -92,7 +104,7 @@ export function jobResourceProperties(job: Pick<Job, 'kind' | 'options'>): strin
     '--property=MemorySwapMax=256M', '--property=CPUWeight=20', '--property=Nice=10'];
   if (job.kind === 'codex' && job.options?.profile === 'companion') return [
     '--slice=wechat-chat.slice', '--property=MemoryHigh=384M', '--property=MemoryMax=512M',
-    '--property=MemorySwapMax=256M', '--property=CPUWeight=100'];
+    '--property=MemorySwapMax=256M', '--property=CPUWeight=100', '--property=RuntimeMaxSec=120'];
   // The server-control entry can run administrator-requested tools; its task
   // budget is separate from the character channel's small chat workers.
   return [];

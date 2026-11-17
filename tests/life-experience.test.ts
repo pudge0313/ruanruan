@@ -76,3 +76,49 @@ test('spoken activity interrupts a proposed experience and invalid details canno
   assert.throws(() => parseLifeProposal(JSON.stringify({ action: 'shop_moment', reason: '看看', detail: { ...detail, participants: ['self', 'user'] } }), true, ['small_shop']));
   assert.throws(() => parseLifeProposal('{"action":"meal","reason":"饿了"}', true, ['small_shop']));
 });
+
+test('a life follow-up starts only after completion, survives the next day, and can be resolved without inventing new goals', t => {
+  const { life, directory } = fixture(t), evening = Date.parse('2026-11-03T20:00:00+08:00');
+  const b = life.claim(evening, true)!;
+  const followUp = { topic: '汤勺凹面为什么会把人照倒', next: '明天换一把勺子再比较距离', status: 'open' };
+  life.settle(b, result('curiosity', { ...detail, followUp } as any), true, evening + 1000);
+  assert.equal(life.snapshot(evening + 60_000).threads, undefined, 'an anticipated question is not yet established');
+  const finished = life.snapshot(evening + 16 * 60_000);
+  assert.equal(finished.threads?.[0].id, b.id); assert.equal(finished.threads?.[0].sourceEventId, b.id);
+  assert.equal(finished.threads?.[0].topic, followUp.topic);
+  assert.equal(finished.recent[0].followUp.status, 'open');
+  const tomorrow = Date.parse('2026-11-04T08:00:00+08:00');
+  const nextDay = life.snapshot(tomorrow);
+  assert.equal(nextDay.threads?.[0].next, followUp.next);
+  const next = life.claim(tomorrow, true)!;
+  assert.ok(next.previousDay?.some(e => e.at === finished.recent[0].at));
+  assert.match(lifeOptions(next, directory, directory).prompt, /明天换一把勺子/);
+  assert.ok(next.availableActions?.includes('curiosity'));
+  life.settle(next, result('curiosity', { ...detail, followUp: { id: b.id, topic: followUp.topic, status: 'closed' } } as any), true, tomorrow + 1000);
+  assert.equal(life.snapshot(tomorrow + 60_000).threads?.length, 1);
+  assert.equal(life.snapshot(tomorrow + 16 * 60_000).threads?.length, 0);
+  assert.equal(life.snapshot(tomorrow + 17 * 60_000).recent.at(-1).followUp.status, 'closed');
+  assert.throws(() => parseLifeProposal(result('curiosity', { ...detail, followUp: { ...followUp, id: 'invented' } } as any).replyText, true, ['small_shop'], [b.id]));
+});
+
+test('interrupted life actions do not establish a follow-up and unattended threads expire', t => {
+  const evening = Date.parse('2026-11-03T20:00:00+08:00');
+  for (const interrupt of [true, false]) {
+    const { life } = fixture(t), b = life.claim(evening, true)!;
+    life.settle(b, result('curiosity', { ...detail, followUp: { topic: '一个小问题', next: '换个角度想想', status: 'open' } } as any), true, evening + 1000);
+    if (interrupt) life.followSpokenActivity({ text: '去洗澡了', at: evening + 2000, until: evening + 3600000, messageId: 'delivered' }, evening + 2000);
+    assert.equal(life.snapshot(evening + 16 * 60_000).threads?.length ?? 0, interrupt ? 0 : 1);
+    assert.equal(life.snapshot(evening + 8 * 86400000).threads?.length ?? 0, 0);
+  }
+});
+
+test('no executable action waits locally without spending a heartbeat attempt, then resumes when time permits', t => {
+  const { life } = fixture(t), boundary = Date.parse('2026-11-03T11:59:00+08:00');
+  life.saveDayPlan(JSON.stringify(dailyLifePlan(boundary, { place: 'shop' })), {}, boundary);
+  assert.equal(life.claim(boundary, true), undefined);
+  assert.equal(life.usage(boundary).attempts.length, 0);
+  assert.match(life.heartbeatContext(boundary)!.waiting, /本地等待/);
+  const next = life.claim(boundary + 2 * 60_000, true)!;
+  assert.ok(next.availableActions!.length > 0);
+  assert.equal(life.usage(boundary + 2 * 60_000).attempts.length, 1);
+});

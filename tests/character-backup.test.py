@@ -139,6 +139,18 @@ class BackupTests(unittest.TestCase):
             self.assertEqual((snapshot/'desktop/app/GENERATE.md').read_text(),'persona instructions')
         with self.assertRaises(ValueError):self.create()
 
+    def test_active_persona_version_links_are_captured(self):
+        persona=self.root/'trusted-persona';version=persona/'versions/V2';version.mkdir(parents=True)
+        (version/'GENERATE.md').write_text('active version instructions')
+        (persona/'prompt-bundle').symlink_to(version,target_is_directory=True)
+        (persona/'GENERATE.md').symlink_to('prompt-bundle/GENERATE.md')
+        (self.desktop/'app/GENERATE.md').symlink_to(persona/'GENERATE.md')
+        with patch.object(backup,'PERSONA_ROOT',persona):
+            snapshot=self.create()
+            self.assertEqual((snapshot/'desktop/app/GENERATE.md').read_text(),'active version instructions')
+            (self.desktop/'app/REVIEW.md').symlink_to(version/'GENERATE.md')
+            with self.assertRaises(ValueError):self.create()
+
     def test_sqlite_vec_snapshot_is_validated_with_trusted_extension(self):
         if not backup.DEFAULT_EXTENSION.is_file():self.skipTest('sqlite-vec not installed')
         root=self.desktop/'app/memory';root.mkdir()

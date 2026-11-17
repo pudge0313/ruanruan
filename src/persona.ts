@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, lstatSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { DATA_DIR } from './constants.js';
@@ -9,6 +9,7 @@ export const BURST_COOLDOWN_MS = 5 * 60 * 1000;
 
 export interface PersonaMetadata {
   version: string;
+  edition?: string;
   fingerprint: string;
   files: { name: string; sha256: string }[];
   bytes: number;
@@ -17,6 +18,7 @@ export interface PersonaSnapshot extends PersonaMetadata { instructions: string;
 
 export const DEFAULT_PROMPT_DIRECTORY = fileURLToPath(new URL('../../personas/ruanruan/', import.meta.url));
 export const EDITABLE_PROMPT_FILES = ['GENERATE.md', 'REVIEW.md'] as const;
+export const PROMPT_BUNDLE_DIRECTORY = 'prompt-bundle';
 function optionalText(path: string) {
   try { return readFileSync(path, 'utf8').trim(); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
@@ -25,6 +27,18 @@ function requiredText(path: string) {
   const text = readFileSync(path, 'utf8').trim();
   if (!text) throw new Error(`提示词文件为空：${path}`);
   return text;
+}
+function promptBundle(directory: string) {
+  const link = join(directory, PROMPT_BUNDLE_DIRECTORY);
+  try { lstatSync(link); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+  // Resolve the bundle once. A concurrent version switch cannot mix one
+  // edition's generation instructions with another edition's review policy.
+  const folder = realpathSync(link);
+  const metadata = JSON.parse(requiredText(join(folder, 'VERSION.json')));
+  if (!/^V[1-9]\d*$/.test(metadata.edition ?? '')) throw new Error('Invalid persona edition');
+  return { edition: String(metadata.edition), generation: requiredText(join(folder, 'GENERATE.md')),
+    review: requiredText(join(folder, 'REVIEW.md')) };
 }
 function section(text: string, title: string | readonly string[]) {
   const titles = typeof title === 'string' ? [title] : title;
@@ -37,12 +51,14 @@ function section(text: string, title: string | readonly string[]) {
   return lines.slice(start + 1, next < 0 ? undefined : next).join('\n').trim();
 }
 export function readGenerationSection(title: string | readonly string[]) {
-  return section(requiredText(join(DEFAULT_PROMPT_DIRECTORY, 'GENERATE.md')), title) ?? '';
+  return section(promptBundle(DEFAULT_PROMPT_DIRECTORY)?.generation ?? requiredText(join(DEFAULT_PROMPT_DIRECTORY, 'GENERATE.md')), title) ?? '';
 }
 function characterBackground(generation: string) {
   return section(generation, ['人物档案与日常', '固定背景']) ?? generation;
 }
 export function loadReviewInstructions(directory = DATA_DIR) {
+  const bundle = promptBundle(directory);
+  if (bundle) return bundle.review;
   const path = join(directory, 'REVIEW.md');
   const review = optionalText(path);
   if (review === undefined) return requiredText(join(DEFAULT_PROMPT_DIRECTORY, 'REVIEW.md'));
@@ -50,22 +66,25 @@ export function loadReviewInstructions(directory = DATA_DIR) {
   return review;
 }
 export function loadCharacterBackground(directory = DATA_DIR) {
+  const bundle = promptBundle(directory);
+  if (bundle) return characterBackground(bundle.generation);
   const generation = optionalText(join(directory, 'GENERATE.md'));
   if (generation !== undefined) return characterBackground(generation);
   return ['persona.md', 'persona/BACKSTORY.md'].map(name => optionalText(join(directory, name)) ?? '').filter(Boolean).join('\n\n');
 }
 
 export function loadPersonaSnapshot(_allowBurst: boolean, directory = DATA_DIR): PersonaSnapshot | undefined {
-  const generation = optionalText(join(directory, 'GENERATE.md'));
+  const bundle = promptBundle(directory);
+  const generation = bundle?.generation ?? optionalText(join(directory, 'GENERATE.md'));
   if (generation !== undefined) {
     if (!generation) throw new Error(`提示词文件为空：${join(directory, 'GENERATE.md')}`);
     const instructions = generation;
-    const reviewInstructions = requiredText(join(directory, 'REVIEW.md'));
+    const reviewInstructions = bundle?.review ?? requiredText(join(directory, 'REVIEW.md'));
     const files = EDITABLE_PROMPT_FILES.map((name, index) => ({ name,
       sha256: createHash('sha256').update(index ? reviewInstructions : instructions).digest('hex') }));
-    return { version: 'ruanruan-core-v6', instructions, reviewInstructions,
+    return { version: 'ruanruan-core-v6', ...(bundle ? { edition: bundle.edition } : {}), instructions, reviewInstructions,
       characterFacts: characterBackground(instructions),
-      files, fingerprint: createHash('sha256').update(JSON.stringify(files)).digest('hex'), bytes: Buffer.byteLength(instructions) };
+      files, fingerprint: createHash('sha256').update(JSON.stringify(bundle ? { edition: bundle.edition, files } : files)).digest('hex'), bytes: Buffer.byteLength(instructions) };
   }
   let persona: string;
   try { persona = readFileSync(join(directory, 'persona.md'), 'utf8').trim(); }

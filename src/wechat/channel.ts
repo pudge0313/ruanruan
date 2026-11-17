@@ -41,7 +41,7 @@ export interface WechatSender {
   sendVideo(peerId: string, context: string, path: string, options?: SendMediaOptions): Promise<SendAcknowledgement>;
   inThread<T>(thread: string | undefined, action: () => Promise<T>, profile?: ConversationProfile, memoryPolicy?: ConversationMemoryPolicy): Promise<T>;
   startTyping(peerId: string, context: string): { stop(): Promise<void> };
-  forConversation?(storageAccountId: string, mention?: {username:string;name:string}|null): WechatSender;
+  forConversation?(storageAccountId: string, mention?: {username:string;name:string}|null, participantId?:string): WechatSender;
 }
 export interface SendMediaOptions { clientId?: string; beforeSend?: () => void; notifyRecipient?: boolean }
 export interface ChannelCallbacks {

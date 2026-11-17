@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import type {Session} from '../src/session.js';
 import type {CodexRunOptions} from '../src/codex/bridge.js';
 const root=mkdtempSync(join(tmpdir(),'thread-continuity-'));process.env.WCB_DATA_DIR=root;
-const {retainDeliveryContext,retainReviewedContext,conversationThreadTitle,isCharacterThreadTitle}=await import('../src/thread-continuity.js');
+const {retainDeliveryContext,retainReviewedContext,retainSupersededContext,conversationThreadTitle,isCharacterThreadTitle}=await import('../src/thread-continuity.js');
 const {createMemoryStore,runWithMemory}=await import('../src/memory.js');
 const {createSessionStore,acceptThread}=await import('../src/session.js');
 const {retireLegacyGroupSession,conversationAccount}=await import('../src/conversation-scope.js');
@@ -15,6 +15,19 @@ const initial=():Session=>({workingDirectory:root,state:'idle',threadId:'same-th
 const options:CodexRunOptions={cwd:root,mode:'plan',profile:'companion',prompt:'然后呢',
  personaContext:{version:'ruanruan-core-v6',fingerprint:'test',files:[],bytes:0},
  conversation:{accountId:'continuity',peerId:'owner',messageIds:[]}};
+
+test('a superseded unsent draft keeps its thread with an explicit no-delivery correction',async()=>{
+ const session=initial(),memory=createMemoryStore('superseded-continuity');
+ assert.equal(retainSupersededContext(session,{threadId:'same-thread',replyText:'未发出的候选',commands:[],fileChanges:[]}),true);
+ assert.equal(session.rotateBeforeNext,false);
+ await runWithMemory(options,session,memory,()=>{},async call=>{
+  assert.equal(call.threadId,'same-thread');
+  assert.deepEqual(call.turnFacts?.previousTurn?.delivery,{status:'incomplete',confirmedTexts:[]});
+  assert.equal(call.turnFacts?.previousTurn?.reviewed?.characterUpdate,null);
+  return {threadId:'same-thread',replyText:'接上新消息',commands:[],fileChanges:[]};
+ });
+ assert.equal(retainSupersededContext(session,{threadId:'other',replyText:'',commands:[],fileChanges:[]}),false);
+});
 
 test('review corrections and incomplete sends resume the same thread without another model call',async()=>{
  const session=initial(),memory=createMemoryStore('continuity');

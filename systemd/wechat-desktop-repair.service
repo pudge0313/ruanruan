@@ -4,7 +4,7 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=/ABSOLUTE/PATH/TO/ruanruan
+WorkingDirectory=/PATH/TO/ruanruan
 ExecStart=/usr/bin/python3 -u desktop/repair_worker.py
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 Environment=WCB_DESKTOP_DATA=/HOME/OF/DEPLOY_USER/.wechat-codex-desktop

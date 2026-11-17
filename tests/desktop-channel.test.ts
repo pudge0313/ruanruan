@@ -13,6 +13,8 @@ import { createDesktopStore, type DesktopDelivery } from '../src/desktop/store.j
 import { desktopCommand } from '../src/desktop/cli.js';
 import { deliverChatMessages } from '../src/utils/chat-reply.js';
 import { deliverImageReply } from '../src/wechat/image-delivery.js';
+import { createRoomStore,ROOM_ACTIVE_MS,ROOM_STANDBY_MS,type RoomEvent } from '../src/desktop/room-context.js';
+import { databaseSourceId,type DatabaseMessageProof } from '../src/desktop/database-proof.js';
 
 // Synthetic files exercise the application contract. No live WeChat window,
 // message sending, model execution or persisted Codex test thread is involved.
@@ -34,6 +36,66 @@ async function until<T>(read: () => T, check: (value: T) => boolean): Promise<T>
   const end = Date.now() + 3000;
   while (true) { const value = read(); if (check(value)) return value; if (Date.now() >= end) assert.fail('interface did not reach expected state'); await pause(5); }
 }
+
+test('a server-confirmed ambient reply activates the room even when self intake was context-only',async t=>{
+ const f=fixture(t);f.config.multiUser=true;
+ f.config.database={accountDirectory:'wxid_self_abcd',selfUsername:'wxid_self',ownerUsername:'owner'};
+ f.config.contacts.push({peerId:'group',uiLabel:'群',identityNote:'synthetic',kind:'group',username:'123@chatroom',members:[{username:'a',name:'A'},{username:'b',name:'B'}]});
+ const rooms=createRoomStore(f.config.queueDirectory),now=Date.now();
+ const event=(id:string,actorId:string,at:number):RoomEvent=>({id,roomId:'123@chatroom',roomName:'群',actorId,actorName:actorId,self:false,at,text:'合成消息',kind:'text'});
+ const trigger=event('trigger','a',now-ROOM_STANDBY_MS);rooms.record(trigger);rooms.consider(trigger,false,trigger.at);
+ assert.equal(rooms.consider(trigger,false,now,true),'ambient');
+ const sender=createDesktopSender(f.config,{store:f.store,journalDirectory:f.root,pollMs:2,receiptTimeoutMs:3000}).forConversation!('group-journal',null,'b');
+ const sent=sender.inThread('thread',()=>sender.sendText('group','','接着聊','active-reply'),'companion');
+ const claim=f.store.claimDelivery()!;
+ const ready=await until(()=>f.store.getDelivery(claim.id),d=>d.status==='ready');
+ const proof:DatabaseMessageProof={...f.config.database,senderUsername:'wxid_self',conversationUsername:'123@chatroom',
+  shard:'message/message_0.db',localId:5,serverId:'12345',createdAt:Date.now(),messageType:1,text:'接着聊',atUsernames:[]};
+ f.store.incoming({peerId:'group',uiLabel:'群',sourceMessageId:databaseSourceId(proof),text:proof.text,database:proof,contextOnly:true});
+ assert.equal(rooms.recent('123@chatroom').find(row=>row.self)!.baseline,true);
+ assert.equal(rooms.consider(event('not-sent-yet','b',proof.createdAt+1000),false,proof.createdAt+1000),undefined);
+ f.store.receipt({id:ready.id,leaseId:ready.leaseId!,status:'sent',uiLabel:'群',database:proof});
+ await sent;
+ assert.equal(rooms.recent('123@chatroom').find(row=>row.self)!.baseline,false);
+ const resumed=createRoomStore(f.config.queueDirectory);
+ assert.equal(resumed.consider(event('b-follows','b',proof.createdAt+4*60_000),false,proof.createdAt+4*60_000),'ambient');
+ assert.equal(resumed.consider(event('new-person','c',proof.createdAt+6*60_000),false,proof.createdAt+6*60_000),'ambient');
+ const expired=proof.createdAt+4*60_000+ROOM_ACTIVE_MS;
+ assert.equal(resumed.consider(event('idle','c',expired),false,expired),undefined);
+ await sender.inThread('thread',()=>sender.sendText('group','','接着聊','active-reply'),'companion');
+ assert.equal(resumed.consider(event('after-ack-replay','c',expired+1000),false,expired+1000),undefined);
+});
+test('failed group delivery never opens an active conversation',async t=>{
+ for(const status of ['rejected','uncertain'] as const) {
+  const f=fixture(t);f.config.multiUser=true;f.config.database={accountDirectory:'wxid_self_abcd',selfUsername:'wxid_self',ownerUsername:'owner'};
+  f.config.contacts.push({peerId:'group',uiLabel:'群',identityNote:'synthetic',kind:'group',username:'123@chatroom'});
+  const sender=createDesktopSender(f.config,{store:f.store,journalDirectory:f.root,pollMs:2,receiptTimeoutMs:3000});
+  const sent=sender.inThread('thread',()=>sender.sendText('group','','接着聊','failed-'+status),'companion');
+  const claim=f.store.claimDelivery()!;const ready=await until(()=>f.store.getDelivery(claim.id),d=>d.status==='ready');
+  f.store.receipt({id:ready.id,leaseId:ready.leaseId!,status,uiLabel:'群',error:'synthetic failed delivery'});
+  await assert.rejects(sent);
+  const rooms=createRoomStore(f.config.queueDirectory),at=Date.now();
+  assert.deepEqual(rooms.recent('123@chatroom'),[]);
+  assert.equal(rooms.consider({id:'followup',roomId:'123@chatroom',roomName:'群',actorId:'b',actorName:'B',self:false,at,text:'继续',kind:'text'},false,at),undefined);
+ }
+});
+test('an image-only character reply also opens the active window after its confirmed send',async t=>{
+ const f=fixture(t);f.config.database={accountDirectory:'wxid_self_abcd',selfUsername:'wxid_self',ownerUsername:'owner'};
+ f.config.contacts.push({peerId:'group',uiLabel:'群',identityNote:'synthetic',kind:'group',username:'123@chatroom'});
+ const proof:DatabaseMessageProof={...f.config.database,senderUsername:'wxid_self',conversationUsername:'123@chatroom',
+  shard:'message/message_0.db',localId:6,serverId:'12346',createdAt:Date.now(),messageType:3,text:'[图片]'};
+ const deliveries=new Map<string,DesktopDelivery>();
+ const store={...f.store,enqueue(input:Parameters<typeof f.store.enqueue>[0]) {
+  const d:DesktopDelivery={...input,id:input.clientId,mention:undefined,accountId:f.config.accountId,uiLabel:'群',status:'sent',evidence:{observedAt:proof.createdAt,database:proof}};
+  deliveries.set(d.id,d);return d;
+ },getDelivery(id:string){return deliveries.get(id)!;}};
+ const sender=createDesktopSender(f.config,{store,journalDirectory:f.root,mention:null});
+ await sender.inThread('thread',()=>sender.sendImage('group','',f.screenshotPath,{clientId:'reaction-only',notifyRecipient:false}),'companion');
+ const rooms=createRoomStore(f.config.queueDirectory),own=rooms.recent('123@chatroom')[0];
+ assert.equal(own.self,true);assert.equal(own.media!.kind,'image');assert.equal(own.media!.localPath,f.screenshotPath);
+ const at=proof.createdAt+1000;
+ assert.equal(rooms.consider({id:'followup',roomId:'123@chatroom',roomName:'群',actorId:'b',actorName:'B',self:false,at,text:'哈哈',kind:'text'},false,at),'ambient');
+});
 
 test('group media is confirmed before its member notification and captions avoid duplicate notifications',async t=>{
   const f=fixture(t);f.config.contacts.push({peerId:'group-alice',uiLabel:'群',identityNote:'synthetic member',
@@ -378,4 +440,22 @@ test('manual takeover holds generation and sending, preserves intake, and never 
   f.store.pause('security check required',f.screenshotPath,'security');
   writeFileSync(path,JSON.stringify({active:false,sessionId:'human-2',endedAt:2}));
   assert.equal(f.store.status().receivePaused,true);
+});
+
+test('proactive cancellation before enqueue or while queued creates no send or uncertain hold',async t=>{
+  const f=fixture(t);let cancelled=true;
+  const sender=createDesktopSender(f.config,{store:f.store,journalDirectory:f.root,pollMs:2,receiptTimeoutMs:1000,beforeSend:()=>{if(cancelled)throw Error('new input');}});
+  await assert.rejects(sender.sendText('owner','','hello','cancel-before'),/new input/);
+  assert.equal(f.store.deliveryByClient('cancel-before'),undefined);
+  cancelled=false;const result=sender.sendText('owner','','hello','cancel-queued');cancelled=true;
+  await assert.rejects(result,/new input/);
+  assert.equal(f.store.deliveryByClient('cancel-queued')?.status,'cancelled');assert.equal(f.store.status().sendPaused,false);
+});
+test('once authorized, a new message cannot turn a proven proactive send into replay or uncertainty',async t=>{
+  const f=fixture(t);let cancelled=false;
+  const sender=createDesktopSender(f.config,{store:f.store,journalDirectory:f.root,pollMs:2,receiptTimeoutMs:1000,beforeSend:()=>{if(cancelled)throw Error('new input');}});
+  const result=sender.sendText('owner','','hello','authorized');const claim=f.store.claimDelivery()!;
+  const ready=await until(()=>f.store.getDelivery(claim.id),d=>d.status==='ready');cancelled=true;
+  f.store.receipt({id:ready.id,leaseId:ready.leaseId!,status:'sent',uiLabel:'唯一备注',screenshotPath:f.screenshotPath,observedText:'hello'});
+  await result;assert.equal(f.store.deliveryByClient('authorized')?.status,'sent');assert.equal(f.store.status().sendPaused,false);
 });

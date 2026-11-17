@@ -19,13 +19,14 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
   const ephemeral = options.ephemeral ?? (options.profile === 'consolidation' || process.env.WCB_CODEX_EPHEMERAL === '1');
   const connection = createConnection(socket);
   const lines = createInterface({ input: connection });
-  const pending = new Map<number, { resolve: (result: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+  const pending = new Map<number, { method:string; resolve: (result: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   const events: string[] = [];
   const tools = options.conversation && options.profile !== 'work' && options.profile !== 'consolidation' ? createWechatTools(options.conversation.accountId, options.conversation.peerId,
     options.profile === 'companion' ? { currentUser: options.currentUser ?? options.prompt,
       after: options.conversation.after, person:options.conversation.person,roomId:options.conversation.roomId,roomContext:options.roomContext, signal: options.signal,
       messageIds: options.conversation.messageIds, messageId: options.conversation.messageIds?.at(-1) } : {}) : undefined;
   let sequence = 0;
+  let toolCalls = 0;
   let threadId = options.threadId;
   let turnId: string | undefined;
   let submitted = false;
@@ -55,7 +56,7 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
     if (finished) { reject(new Error('Codex 连接已结束')); return; }
     const id = ++sequence;
     const deadline = setTimeout(() => { pending.delete(id); reject(new Error(`Codex ${method} 未响应`)); }, 30000);
-    pending.set(id, { resolve, reject, timer: deadline });
+    pending.set(id, { method, resolve, reject, timer: deadline });
     send({ id, method, params });
   });
   const emit = (event: any) => { events.push(JSON.stringify(event)); options.onEvent?.(event); };
@@ -78,10 +79,11 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
       ...(usageEvents.length?tokenUsage(sumReportedUsage(usageEvents.map(value=>tokenUsage(value.last)))):{}),
       ...(usageEvents.length?{usageDetails:{source:'codex-app-server',scope:usageEvents.every(value=>value.total)?'reported_requests':'last_request',
         raw:usageEvents,observedCalls:usageEvents.length}}:{}),
-      mediaCandidates: tools?.candidates, imageRequests: tools?.imageRequests, observedImages:tools?.viewedImages,
+      toolCalls, mediaCandidates: tools?.candidates, imageRequests: tools?.imageRequests, observedImages:tools?.viewedImages,
       recognizedMedia: tools?.recognizedMedia,
       memoryForgotten: tools?.forgotten,
       recalledRoomContext: tools?.recalledRoomContext,
+      recalledMemory: tools?.recalledMemory,
       fishingEvidence: tools?.fishingEvidence,
       crossDeliveries:tools?.crossDeliveries,
       acceptedInputIds,
@@ -128,6 +130,9 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
     if (message.id !== undefined && !message.method) {
       const item = pending.get(message.id);
       if (!item) return;
+      // Notifications can share the response's socket chunk, before the await
+      // continuation runs. Bind the returned turn before consuming its deltas.
+      if(item.method==='turn/start'&&typeof message.result?.turn?.id==='string')turnId=message.result.turn.id;
       clearTimeout(item.timer); pending.delete(message.id);
       if (message.error) item.reject(new Error(message.error.message)); else item.resolve(message.result);
       return;
@@ -138,6 +143,7 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
           send({ id: message.id, result: { success: false, contentItems: [{ type: 'inputText', text: '工具请求不属于当前轮次' }] } });
           return;
         }
+        toolCalls++;
         void tools.call(message.params.tool, message.params.arguments).then(value => {
           if (!finished) send({ id: message.id, result: { success: true, contentItems: (value as any)?.contentItems??[{ type: 'inputText', text: JSON.stringify(value) }] } });
         }, error => {
@@ -158,6 +164,7 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
       if (cancelled) void interrupt();
     } else if (message.method === 'item/agentMessage/delta') {
       firstTokenMs ??= Date.now() - startedAt;
+      if(typeof p.delta==='string')options.onTextDelta?.(p.delta);
     } else if (message.method === 'item/started' || message.method === 'item/completed') {
       const item = p.item;
       const type = ({ agentMessage: 'agent_message', commandExecution: 'command_execution', fileChange: 'file_change', contextCompaction: 'context_compaction' } as Record<string, string>)[item.type];
@@ -192,7 +199,8 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
   if (options.signal?.aborted) abort();
   if (options.timeoutMs && options.timeoutMs > 0) timer = setTimeout(() => { timedOut = true; abort(); }, options.timeoutMs);
   try {
-    await request('initialize', { clientInfo: { name: 'wechat_codex', version: '1.0.0' }, capabilities: { experimentalApi: true } });
+    await request('initialize', { clientInfo: { name: options.profile === 'companion' || (options.timeoutMs ?? 0) > 0
+      ? 'wechat_codex_bounded' : 'wechat_codex', version: '1.0.0' }, capabilities: { experimentalApi: true } });
     send({ method: 'initialized', params: {} });
     const loaded = await request(threadId ? 'thread/resume' : 'thread/start', {
       ...(threadId ? { threadId, excludeTurns: true } : {}),

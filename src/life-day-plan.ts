@@ -143,8 +143,11 @@ export function dayPlanContext(plan: LifeDayPlan | undefined, now: number) {
   const local = beijingTime(now);
   if (!plan || plan.day !== local.slice(0, 10)) return undefined;
   const currentMinute = minute(local.slice(11, 16));
+  // Old plans contain weather=unknown. Live conditions belong to the separate
+  // timestamped weather cache, not to a once-a-day immutable intention.
+  const backdrop = plan.backdrop ? (({ weather: _legacyWeather, ...value }) => value)(plan.backdrop) : undefined;
   return { day: plan.day, timezone: LIFE_TIMEZONE, status: 'intentions_only',
-    backdrop: plan.backdrop,
+    backdrop,
     note: '生活安排是意向，不能声称已经做过。班次沿用本周固定班表；休闲意向可调整，实际对话、当前活动及已完成事件保持原有事实。',
     slots: plan.slots.filter(slot => minute(slot.to) > currentMinute && minute(slot.from) < currentMinute + 180).slice(0, 4) };
 }

@@ -19,7 +19,7 @@ test('reviewed quiet decision suppresses sending without a fabricated outbound m
  assert.equal(hasCharacterApproval({...r,characterUpdate:{social:{...r.characterUpdate!.social!,effect:'harassment'}}}),false);
 });
 test('active personal cooldown skips the model while work mode keeps functioning',async()=>{
- const memory=createMemoryStore('paused');memory.socialObserve('p','m','别理我',{intent:'conflict',effect:'harassment',mode:'pause',minutes:15,userQuote:'别理我'});
+ const memory=createMemoryStore('paused');memory.socialObserve('p','m','别理我',{intent:'closing',effect:'none',mode:'pause',minutes:15,userQuote:'别理我'});
  let calls=0;const runner=async()=>{calls++;return{replyText:'工作入口正常\n<<<WCB_MEMORY_V1>>>\n{"upsert":[],"remove":[]}',commands:[],fileChanges:[]};};
  const base={cwd:root,mode:'plan' as const,prompt:'喂',conversation:{accountId:'paused',peerId:'p'}};
  const r=await runConversationTurn({...base,profile:'companion',personaContext:persona},{state:'idle',workingDirectory:root},memory,()=>{},runner);

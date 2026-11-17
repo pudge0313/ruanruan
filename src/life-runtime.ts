@@ -7,13 +7,14 @@ import { runCodex, type CodexRunOptions, type CodexRunResult } from './codex/bri
 import {tokenUsage} from './usage.js';
 
 export function lifeRuntime(directory = DATA_DIR) {
-  let value: { backend?: string; apiModel?: string; codexModel?: string } = {};
+  let value: { backend?: string; apiModel?: string; codexModel?: string;reasoningEffort?:string } = {};
   try { value = JSON.parse(readFileSync(join(directory, 'providers', 'heartbeat.json'), 'utf8')); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Invalid heartbeat configuration'); }
   if (value.backend !== undefined && !['api', 'codex'].includes(value.backend)) throw new Error('Invalid heartbeat backend');
+  if(value.reasoningEffort!==undefined&&!['low','medium','high'].includes(value.reasoningEffort))throw new Error('Invalid heartbeat reasoning effort');
   const provider = value.backend === 'api' ? 'api' : 'codex';
-  return { provider, model: provider === 'api' ? value.apiModel ?? 'gpt-6.1-sol' : value.codexModel ?? 'gpt-6-luna',
-    reasoningEffort: 'medium', serviceTier: 'default' } as const;
+  return { provider, model: provider === 'api' ? value.apiModel ?? 'gpt-6-luna' : value.codexModel ?? 'gpt-6-luna',
+    reasoningEffort: (value.reasoningEffort??'low') as 'low'|'medium'|'high', serviceTier: 'default' } as const;
 }
 
 // The same life prompt and outcome validation are used on both providers.
@@ -30,7 +31,7 @@ export async function runLife(options: CodexRunOptions & { maxOutputTokens?: num
       response = await request(`${credentials.baseUrl}/responses`, {
         method: 'POST', redirect: 'error', signal: options.signal ? AbortSignal.any([timeout, options.signal]) : timeout,
         headers: { authorization: `Bearer ${credentials.apiKey}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ model: options.model ?? 'gpt-6.1-sol', reasoning: { effort: options.reasoningEffort ?? 'medium' },
+        body: JSON.stringify({ model: options.model ?? 'gpt-6-luna', reasoning: { effort: options.reasoningEffort ?? 'low' },
           instructions: [options.baseInstructions, options.developerInstructions].filter(Boolean).join('\n\n'),
           input: `请用 JSON 输出。\n${options.prompt}`, text: { format: { type: 'json_object' } }, max_output_tokens: options.maxOutputTokens ?? 2048,
           service_tier: 'default', store: false }),

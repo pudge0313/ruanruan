@@ -9,6 +9,8 @@ desktop/__pycache__/
 .superpowers/
 
 dist-control/
+dist-live/
+.live-api-build/
 dist-qq/
 .desktop-release-*/
 __pycache__/
@@ -20,3 +22,29 @@ __pycache__/
 /local-control/
 /src/control/
 /tests/control/
+
+# Runtime state is created locally; do not publish DB binaries.
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.sqlite3.*
+.env.*
+!.env.example
+.wechat-codex-desktop/
+.ruanruan-live/
+/data/
+/backups/
+/database-state/
+/providers/
+/sessions/
+/conversations/
+/jobs/
+.task-build/
+.release-build/
+
+# Also ignore local build/dependency symlinks.
+/node_modules
+/dist

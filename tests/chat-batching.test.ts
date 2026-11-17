@@ -36,13 +36,16 @@ for (const scenario of ['alice', 'bob', 'superseded']) {
       account, session, store, sender, { workingDirectory: root });
     }
     const replyText = '今天上班怎么啦';
-    writeStatus(job.id, { state: 'completed', phase: 'done', updatedAt: Date.now(), result: { replyText, commands: [], fileChanges: [],
+    writeStatus(job.id, { state: 'completed', phase: 'done', updatedAt: Date.now(), result: { replyText, threadId:`existing-${scenario}`,commands: [], fileChanges: [],
       superseded: scenario === 'superseded',
       characterReview: scenario === 'superseded' ? undefined : { status: 'approved', checks: 1, elapsedMs: 0, issues: [], model: 'offline-fixture', inputTokens: 0, outputTokens: 0,
         approvedReplyHash: createHash('sha256').update(replyText).digest('hex') } } });
     await watchJob(job.id, account, session, store, sender, { workingDirectory: root });
     assert.deepEqual(messages, actorId === 'alice' ? [] : [replyText]);
-    if(scenario==='superseded')assert.equal(session.rotateBeforeNext,true);
+    if(scenario==='superseded') {
+      assert.equal(session.rotateBeforeNext,false);assert.equal(session.threadId,`existing-${scenario}`);
+      assert.deepEqual(session.threadFeedback.delivery.confirmedTexts,[]);
+    }
     else if(actorId==='alice') {
       assert.notEqual(session.rotateBeforeNext,true);assert.equal(session.threadId,`existing-${scenario}`);
       assert.equal(session.threadFeedback.delivery.status,'incomplete');

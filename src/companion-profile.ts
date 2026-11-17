@@ -20,6 +20,7 @@ export function conversationOptions(route: RoutingDecision, profile: 'companion'
   if (profile !== 'companion') return options;
   const targets = loadCharacterModels();
   const selected = withChatLlm({ ...options, ...targets.generation,
+    ...(targets.participation ? { replyDecisionTarget: targets.participation } : {}),
     ...(targets.review ? { reviewTarget: targets.review } : {}),
     ...(targets.repair ? { repairTarget: targets.repair } : {}),
     cwd: '', mode: 'plan', prompt: '', profile: 'companion' });

@@ -32,6 +32,48 @@ async function fixture(t: any, handle: (value: any, send: (value: unknown) => vo
 const response = (send: (value: unknown) => void, value: any, result: any) => send({ id: value.id, result });
 const notification = (send: (value: unknown) => void, method: string, params: any) => send({ method, params });
 
+test('none reaches turn/start unchanged for new and resumed API-backed turns',async t=>{
+  for(const resume of [false,true]) {
+    let sent=false;
+    const path=await fixture(t,(value,send)=>{
+      if(value.method==='initialize')response(send,value,{});
+      if(value.method===(resume?'thread/resume':'thread/start')) {
+        assert.equal(value.params.model,'gpt-6-sol');assert.equal(value.params.modelProvider,'wcb_openai');
+        response(send,value,{thread:{id:'none-thread'}});
+      }
+      if(value.method==='turn/start') {
+        sent=true;assert.equal(value.params.effort,'none');assert.equal(value.params.model,'gpt-6-sol');
+        response(send,value,{turn:{id:'none-turn'}});
+        notification(send,'item/completed',{threadId:'none-thread',turnId:'none-turn',item:{type:'agentMessage',text:'ok',phase:'final_answer'}});
+        notification(send,'turn/completed',{threadId:'none-thread',turn:{id:'none-turn',status:'completed'}});
+      }
+    });
+    const result=await runAppServerCodex({cwd:'/tmp',mode:'plan',profile:'consolidation',ephemeral:true,
+      model:'gpt-6-sol',modelProvider:'wcb_openai',reasoningEffort:'none',serviceTier:'default',
+      threadId:resume?'none-thread':undefined,prompt:'offline',timeoutMs:2000},path);
+    assert.ok(sent);assert.equal(result.error,undefined);assert.equal(result.replyText,'ok');assert.equal(result.toolCalls,0);
+  }
+});
+
+test('optional text delta callback streams only the active native turn',async t=>{
+  const deltas:string[]=[];
+  const path=await fixture(t,(value,send)=>{
+    if(value.method==='initialize')response(send,value,{});
+    if(value.method==='thread/start')response(send,value,{thread:{id:'delta-thread'}});
+    if(value.method==='turn/start'){
+      response(send,value,{turn:{id:'delta-turn'}});
+      notification(send,'item/agentMessage/delta',{threadId:'other-thread',turnId:'delta-turn',delta:'不属于本线程'});
+      notification(send,'item/agentMessage/delta',{threadId:'delta-thread',turnId:'other-turn',delta:'不属于本轮'});
+      notification(send,'item/agentMessage/delta',{threadId:'delta-thread',turnId:'delta-turn',delta:'第一句'});
+      notification(send,'item/completed',{threadId:'delta-thread',turnId:'delta-turn',item:{type:'agentMessage',text:'第一句',phase:'final_answer'}});
+      notification(send,'turn/completed',{threadId:'delta-thread',turn:{id:'delta-turn',status:'completed'}});
+    }
+  });
+  const result=await runAppServerCodex({cwd:'/tmp',mode:'plan',profile:'consolidation',ephemeral:true,prompt:'测试',
+    timeoutMs:2000,onTextDelta:text=>deltas.push(text)},path);
+  assert.equal(result.error,undefined);assert.equal(result.replyText,'第一句');assert.deepEqual(deltas,['第一句']);
+});
+
 test('native usage counts successive requests once and preserves raw cache facts',async t=>{
   const path=await fixture(t,(value,send)=>{
     if(value.method==='initialize')response(send,value,{});
@@ -223,7 +265,10 @@ test('WeChat-only dynamic tools complete through the native protocol and remain 
     conversation: { accountId, peerId: 'owner' }, timeoutMs: 2000 }, path);
   assert.equal(result.error, undefined);
   assert.equal(result.replyText, '接上刚才的新闻');
+  assert.equal(result.toolCalls, 1);
   assert.ok(registered && completed);
+  assert.equal(result.recalledMemory?.[0].scope.peerId,'owner');
+  assert.match(JSON.stringify(result.recalledMemory?.[0].result),/城市数字化标准体系文件发布/);
 });
 
 test('runtime completion returns without process shutdown and preserves final text, files, usage and settings', async t => {

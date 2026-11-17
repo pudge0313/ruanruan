@@ -8,9 +8,12 @@ test('background and character workers have separate bounded resource pools', ()
     assert.ok(values.includes('--slice=wechat-background.slice'));
     assert.ok(values.includes('--property=MemoryMax=512M'));
     assert.ok(values.includes('--property=MemorySwapMax=256M'));
+    assert.ok(!values.some(value => value.includes('RuntimeMaxSec')));
   }
   const chat = jobResourceProperties({kind: 'codex', options: {cwd: '/tmp', prompt: 'fixture', profile: 'companion', mode: 'plan'}});
   assert.ok(chat.includes('--slice=wechat-chat.slice'));
   assert.ok(chat.includes('--property=MemoryMax=512M'));
+  assert.ok(chat.includes('--property=RuntimeMaxSec=120'));
+  assert.deepEqual(jobResourceProperties({kind: 'codex', options: {cwd: '/tmp', prompt: 'fixture', profile: 'work', mode: 'plan'}}), []);
   assert.deepEqual(jobResourceProperties({kind: 'update'}), []);
 });

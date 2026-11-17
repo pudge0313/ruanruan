@@ -10,15 +10,20 @@ import { loadDesktopConfig, requireDesktopEnabled, type DesktopConfig } from './
 import { createDesktopStore, type DesktopDelivery } from './store.js';
 import { createRoomStore } from './room-context.js';
 import { deploymentHeld } from './deployment-hold.js';
+import { databaseSourceId } from './database-proof.js';
 import { dirname, join } from 'node:path';
+import {readSleepStatus} from '../sleep-policy.js';
 
 export function createDesktopSender(config: DesktopConfig, options: {
-  store?: ReturnType<typeof createDesktopStore>; journalDirectory?: string; journalAccountId?: string; pollMs?: number; receiptTimeoutMs?: number; mention?: {username:string;name:string}|null;
+  beforeSend?: () => void;
+  store?: ReturnType<typeof createDesktopStore>; journalDirectory?: string; journalAccountId?: string; pollMs?: number; receiptTimeoutMs?: number; mention?: {username:string;name:string}|null; participantId?:string;
 } = {}): WechatSender {
   const store = options.store ?? createDesktopStore(config);
   const context = new AsyncLocalStorage<{ thread?: string; profile: ConversationProfile; memoryPolicy?: ConversationMemoryPolicy }>();
   async function send(peerId: string, token: string, kind: 'text' | 'image' | 'video', value: string,
     clientId = `wcc-${randomUUID()}`, beforeSend?: () => void, mentionOnly = false): Promise<SendAcknowledgement> {
+    options.beforeSend?.();
+    const guard=()=>{options.beforeSend?.();beforeSend?.();};
     const current = context.getStore() ?? { profile: 'control' as const };
     const task = store.enqueue({ peerId, clientId, kind, context: token, thread:current.thread, profile:current.profile, mention:options.mention,
       ...(kind === 'text' ? { text: value, mentionOnly } : { file: value }) });
@@ -30,10 +35,13 @@ export function createDesktopSender(config: DesktopConfig, options: {
       // Its sender must keep waiting for that same delivery's real receipt.
       if (result.status === 'ready' && 'recoveryExtended' in result && result.recoveryExtended === true
         && Number.isFinite(result.leaseUntil)) deadline = Math.max(deadline, result.leaseUntil! + 5000);
+      if (result.status === 'queued' && options.beforeSend) {
+        try { options.beforeSend(); } catch(e) { store.cancelUnsent(task.id,'Proactive delivery cancelled before authorization'); throw e; }
+      }
       if (result.status === 'claimed') {
         // Recheck mode changes/cancellation immediately before the GUI operator
         // can act, rather than authorizing an image when it first enters a queue.
-        try { store.authorizeDelivery(task.id, beforeSend); }
+        try { store.authorizeDelivery(task.id, guard); }
         catch (e) { store.cancelUnsent(task.id, 'Delivery cancelled before UI authorization'); throw e; }
         continue;
       }
@@ -60,6 +68,19 @@ export function createDesktopSender(config: DesktopConfig, options: {
         ...(current.memoryPolicy ? { memoryPolicy: current.memoryPolicy } : {}),
       }, result.evidence.observedAt, current.thread, current.profile);
     } catch { logger.error('Desktop send confirmed but journal unavailable; do not resend'); }
+    const contact=config.contacts.find(c=>c.peerId===peerId),proof=result.evidence.database;
+    if(current.profile==='companion'&&contact?.kind==='group'&&contact.username&&config.database&&proof) {
+      try {
+        // The reader marks self messages context-only to avoid replying to
+        // ourselves. A confirmed send is a separate fact and opens the room's
+        // active window immediately, even if that row was imported as baseline.
+        createRoomStore(config.queueDirectory).record({id:databaseSourceId(proof),roomId:contact.username,
+          roomName:contact.uiLabel,actorId:config.database.selfUsername,actorName:'阮阮',self:true,
+          at:proof.createdAt,text:proof.displayText??(proof.text|| (kind==='text'?value:kind==='image'?'[图片]':'[视频]')),
+          kind,mentions:proof.atUsernames,baseline:false,
+          ...(kind!=='text'?{media:{kind,key:proof.fileMd5??clientId,localPath:value,status:'available' as const}}:{})},options.participantId);
+      } catch { logger.error('Desktop group send confirmed but active conversation state unavailable; do not resend'); }
+    }
     // Database mode also verifies a new server-acknowledged outgoing row.
     // Neither that acknowledgement nor a screenshot is a read receipt.
     return { messageIdPresent: !!result.evidence.database?.serverId, desktopEvidence: result.evidence };
@@ -81,7 +102,7 @@ export function createDesktopSender(config: DesktopConfig, options: {
     sendText: (peer, token, text, client) => send(peer, token, 'text', text, client),
     sendImage: media('image'), sendVideo: media('video'),
     inThread: (thread, action, profile = 'control', memoryPolicy) => context.run({ thread, profile, memoryPolicy }, action),
-    forConversation: (storageAccountId,mention) => createDesktopSender(config,{...options,store,journalAccountId:storageAccountId,...(mention!==undefined?{mention}:{})}),
+    forConversation: (storageAccountId,mention,participantId) => createDesktopSender(config,{...options,store,journalAccountId:storageAccountId,participantId,...(mention!==undefined?{mention}:{})}),
     startTyping: () => ({ stop: async () => {} }),
   };
 }
@@ -91,7 +112,7 @@ export function createDesktopMonitor(config: DesktopConfig, callbacks: ChannelCa
 } = {}) {
   const store = options.store ?? createDesktopStore(config), controller = new AbortController();
   const rooms=createRoomStore(config.queueDirectory);
-  let nextStandbyCheck=0;
+  let nextStandbyCheck=0,wasSleeping=false;
   return {
     async run() {
       requireDesktopEnabled(config);
@@ -104,7 +125,10 @@ export function createDesktopMonitor(config: DesktopConfig, callbacks: ChannelCa
         if (options.reloadConfig) Object.assign(config,options.reloadConfig());
         if(Date.now()>=nextStandbyCheck) {
           nextStandbyCheck=Date.now()+1000;
-          if(!store.status().paused)for(const due of rooms.due()) {
+          const sleep=readSleepStatus(join(dirname(config.queueDirectory),'app','character-life'));
+          if(sleep.sleeping&&!wasSleeping)rooms.suspend();
+          wasSleeping=sleep.sleeping;
+          if(!sleep.sleeping&&!store.status().paused)for(const due of rooms.due(Date.now(),sleep.groupsSince)) {
             const message=store.storedIncoming(due.eventId);
             if(message)try { await callbacks.onMessage({...message,scheduledRoomCheck:true}); }
             catch(error) { logger.error('Scheduled room check failed', {room:due.roomId,error:String(error).slice(0,200)}); }

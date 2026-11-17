@@ -9,7 +9,9 @@ process.env.WCB_DATA_DIR=root;
 const { createMemoryStore } = await import('../src/memory.js');
 const { createConversationStore } = await import('../src/conversation.js');
 const { runConversationTurn } = await import('../src/chat-retry.js');
+const { hasCharacterApproval } = await import('../src/character-review.js');
 const { hasUnconsumedChatInput } = await import('../src/jobs.js');
+const { CHARACTER_TURN_TIMEOUT_MS } = await import('../src/constants.js');
 test.after(()=>rmSync(root,{recursive:true,force:true}));
 import type { CodexRunOptions, CodexRunResult } from '../src/codex/bridge.js';
 import type { Session } from '../src/session.js';
@@ -53,7 +55,7 @@ test('capacity recovery starts one fresh Terra thread with actual history, relev
   assert.equal(answer.timing?.elapsedMs, 50); assert.equal(answer.timing?.firstTokenMs, 30);
   assert.equal(session.threadId, 'new-thread'); assert.equal(session.rotateBeforeNext, false);
   assert.equal(journal.prepare('new-thread', []).text, '');
-  assert.equal(events[0].type, 'chat.capacity_retry');
+  assert.ok(events.some(event=>event.type==='chat.capacity_retry'));
 });
 
 test('continued capacity failures stop after one retry and keep the next message recoverable', async t => {
@@ -105,6 +107,18 @@ test('a newer unconsumed batch retains the old draft without spending a review c
   assert.equal(session.rotateBeforeNext,true);
 });
 
+test('new messages do not restart or review a valid quiet decision',async t=>{
+ const {memory,session,options}=fixture(t);
+ options.personaContext={version:'ruanruan-core-v6',fingerprint:'offline',files:[],bytes:0};
+ options.isSuperseded=()=>true;let calls=0;
+ const answer=await runConversationTurn(options,session,memory,()=>{},async()=>{
+  calls++;return {...result(),threadId:'quiet-thread',replyText:'<<<RUANRUAN_STATE>>>\n'+JSON.stringify({social:{intent:'chat',effect:'none',mode:'quiet',userQuote:options.prompt}})};
+ });
+ assert.equal(calls,1);assert.equal(answer.superseded,undefined);assert.equal(answer.replyDisposition,'no_reply');
+ assert.equal(answer.characterReview?.checks,0);assert.equal(session.threadId,'quiet-thread');
+ assert.notEqual(session.rotateBeforeNext,true);
+});
+
 test('freshness uses actual group members and ignores supplements already accepted by steering', () => {
   const context = {kind:'group',conversationId:'room',actorId:'alice',actorName:'同名',conversationName:'群'};
   const job:any={accountId:'freshness',fromUserId:'room-peer',options:{profile:'companion'},session:{chatContext:context}};
@@ -128,4 +142,127 @@ test('low affinity still reaches generation; an explicit finite pause remains ho
  pausedUntil=Date.now()+60000;
  const paused=await runConversationTurn(options,session,memory,()=>{},runner);
  assert.equal(calls,1);assert.equal(paused.replyDisposition,'no_reply');
+});
+
+const gateTarget = {provider:'openai',model:'gpt-5.6-luna',reasoningEffort:'none' as const,serviceTier:'default' as const};
+const gateReport = (shouldReply:boolean) => ({at:Date.now(),elapsedMs:12,provider:'openai',model:'gpt-5.6-luna',
+  status:'decided' as const,shouldReply,reason:shouldReply?'follow_up' as const:'side_chat' as const,inputTokens:90,outputTokens:10});
+test('Luna quiet skips generation, review and memory retrieval without changing the reply thread',async t=>{
+ const {memory,session,options}=fixture(t);
+ options.personaContext={version:'ruanruan-core-v6',fingerprint:'offline',files:[],bytes:0};
+ options.replyDecisionTarget=gateTarget;
+ const events:any[]=[];options.onEvent=event=>events.push(event);
+ options.isSuperseded=()=>true;
+ options.nextInput=()=>{throw Error('the gate must not consume subsequent queued messages');};
+ const before=JSON.stringify(session),state=JSON.stringify(memory.load());
+ t.mock.method(memory,'prepareTurn',()=>{throw Error('quiet gate must skip retrieval');});
+ let decisions=0;
+ const answer=await runConversationTurn(options,session,memory,()=>{throw Error('no thread change');},
+  async()=>{throw Error('no generation or review');},async()=>{decisions++;return gateReport(false);});
+ assert.equal(decisions,1);assert.equal(answer.replyDisposition,'no_reply');assert.equal(answer.generationSkipped,true);
+ assert.equal(answer.characterUpdate,undefined);assert.equal(answer.characterReview?.checks,0);
+ assert.equal(answer.replyDecision?.inputTokens,90);assert.equal(answer.inputTokens,undefined);
+ assert.ok(hasCharacterApproval(answer));assert.equal(hasCharacterApproval({...answer,replyText:'偷偷回复'}),false);
+ assert.equal(hasCharacterApproval({...answer,replyDecision:{...gateReport(true)}}),false);
+ assert.equal(JSON.stringify(session),before);assert.equal(JSON.stringify(memory.load()),state);
+ assert.equal(events.some(event=>event.type==='chat.generation'),false);
+});
+
+test('positive Luna decision precedes unchanged generation and factual review, with separate usage',async t=>{
+ const {memory,session,options}=fixture(t);
+ options.personaContext={version:'ruanruan-core-v6',fingerprint:'offline',files:[],bytes:0};
+ options.replyDecisionTarget=gateTarget;options.model='gpt-6-sol';options.reasoningEffort='low';options.serviceTier='default';
+ options.reviewTarget={model:'gpt-6-sol',reasoningEffort:'medium',serviceTier:'default'};
+ const order:string[]=[];
+ const answer=await runConversationTurn(options,session,memory,()=>{},async call=>{
+  assert.equal(call.model,'gpt-6-sol');
+  assert.doesNotMatch(call.prompt,/"should_reply"|side_chat/);
+  if(call.profile==='companion') {
+   order.push('generation');assert.equal(call.reasoningEffort,'low');
+   return {...result(),replyText:'吃面呀',threadId:'reply-thread',inputTokens:1000,outputTokens:5,timing:{elapsedMs:20}};
+  }
+  order.push('review');assert.equal(call.reasoningEffort,'medium');
+  return {...result(),replyText:'{"verdict":"pass","issues":[]}',inputTokens:500,outputTokens:10};
+ },async()=>{order.push('decision');return gateReport(true);});
+ assert.deepEqual(order,['decision','generation','review']);assert.equal(answer.replyText,'吃面呀');
+ assert.equal(answer.replyDecision?.inputTokens,90);assert.equal(answer.inputTokens,1000);
+ assert.equal(answer.generationSkipped,undefined);assert.ok(hasCharacterApproval(answer));
+});
+
+test('failed Luna decision retains the original thread without costly generation fallback',async t=>{
+ const {memory,session,options}=fixture(t);
+ options.personaContext={version:'ruanruan-core-v6',fingerprint:'offline',files:[],bytes:0};
+ options.replyDecisionTarget=gateTarget;const before=JSON.stringify(session);
+ const answer=await runConversationTurn(options,session,memory,()=>{},async()=>{throw Error('must not fall back');},
+  async()=>({...gateReport(false),status:'failed',shouldReply:undefined,error:'接话判断 API HTTP 429'}));
+ assert.equal(answer.error,'接话判断 API HTTP 429');assert.equal(answer.generationSkipped,true);
+ assert.equal(answer.replyDisposition,undefined);assert.equal(hasCharacterApproval(answer),false);
+ assert.equal(JSON.stringify(session),before);
+});
+
+test('gate, generation and review share one deadline; a late approval cannot be sent', async t => {
+ const {memory,session,options}=fixture(t);
+ options.personaContext={version:'ruanruan-core-v6',fingerprint:'offline',files:[],bytes:0};
+ options.replyDecisionTarget=gateTarget;
+ t.mock.timers.enable({apis:['setTimeout']});
+ let started!:()=>void, reviewSignal:AbortSignal|undefined;
+ const reviewing=new Promise<void>(resolve=>{started=resolve;});
+ let calls=0;
+ const pending=runConversationTurn(options,session,memory,()=>{},async call=>{
+  calls++;
+  if(call.profile==='companion') {
+   t.mock.timers.tick(60000);
+   return {...result(),replyText:'吃面呀',threadId:'deadline-thread',inputTokens:100,acceptedInputIds:['followup']};
+  }
+  reviewSignal=call.signal;started();
+  await new Promise<void>(resolve=>call.signal!.addEventListener('abort',()=>resolve(),{once:true}));
+  // Simulate a reply arriving at the same time as cancellation.
+  return {...result(),replyText:'{"verdict":"pass","issues":[]}'};
+ },async()=>{t.mock.timers.tick(10000);return gateReport(true);});
+ await reviewing;
+ t.mock.timers.tick(CHARACTER_TURN_TIMEOUT_MS-70000-1);
+ assert.equal(reviewSignal?.aborted,false);
+ t.mock.timers.tick(1);
+ const answer=await pending;
+ assert.equal(reviewSignal?.aborted,true);assert.equal(calls,2);
+ assert.match(answer.error!,/超过 90 秒/);assert.equal(answer.replyText,'');
+ assert.equal(answer.replyDisposition,undefined);assert.equal(answer.retainedDraft,undefined);
+ assert.equal(hasCharacterApproval(answer),false);assert.deepEqual(answer.crossDeliveries,[]);
+ assert.equal(answer.inputTokens,100);assert.deepEqual(answer.acceptedInputIds,['followup']);
+ assert.equal(session.rotateBeforeNext,true);
+});
+
+test('a generation timeout cannot start a capacity retry and a later turn gets a fresh budget', async t => {
+ const {memory,session,options}=fixture(t);
+ t.mock.timers.enable({apis:['setTimeout']});
+ let started!:()=>void,calls=0;
+ const generating=new Promise<void>(resolve=>{started=resolve;});
+ const pending=runConversationTurn(options,session,memory,()=>{},async call=>{
+  calls++;started();
+  await new Promise<void>(resolve=>call.signal!.addEventListener('abort',()=>resolve(),{once:true}));
+  return result(capacity);
+ });
+ await generating;t.mock.timers.tick(CHARACTER_TURN_TIMEOUT_MS);
+ const answer=await pending;
+ assert.equal(calls,1);assert.equal(answer.capacityRetries,undefined);assert.match(answer.error!,/超过 90 秒/);
+ let nextSignal:AbortSignal|undefined;
+ const next=await runConversationTurn(options,session,memory,()=>{},async call=>{
+  nextSignal=call.signal;assert.equal(call.threadId,undefined);
+  return {...result(),replyText:'早呀',threadId:'fresh-thread'};
+ });
+ assert.equal(next.replyText,'早呀');assert.equal(next.error,undefined);
+ t.mock.timers.tick(CHARACTER_TURN_TIMEOUT_MS);
+ assert.equal(nextSignal?.aborted,false,'successful turns clear their deadline');
+});
+
+test('work profile does not inherit the character deadline', async t => {
+ const {memory,session,options}=fixture(t);options.profile='work';
+ const controller=new AbortController();options.signal=controller.signal;
+ t.mock.timers.enable({apis:['setTimeout']});
+ const answer=await runConversationTurn(options,session,memory,()=>{},async call=>{
+  t.mock.timers.tick(CHARACTER_TURN_TIMEOUT_MS*2);
+  assert.equal(call.signal,controller.signal);assert.equal(call.signal?.aborted,false);
+  return result();
+ });
+ assert.equal(answer.error,undefined);
 });

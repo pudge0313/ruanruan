@@ -146,7 +146,8 @@ test('active chat workers must be stopped before erasure; active life/work jobs 
 test('reset forgets per-person scores and pending pictures while preserving world and other accounts',()=>{
  const f=fixture(),metrics=createCharacterMetrics(join(f.directory,'character-life')),at=Date.now();
  const key=JSON.stringify([f.account.accountId,f.account.userId]),other=JSON.stringify([f.other.accountId,f.other.userId]);
- const decision={intent:'conflict' as const,effect:'harassment' as const,mode:'pause' as const,userQuote:'测试原句',minutes:15};
+ const decision={intent:'conflict' as const,effect:'harassment' as const,mode:'pause' as const,userQuote:'测试原句',minutes:15,
+   refusal:{messageId:'out:refusal',quote:'这件事不想做'}};
  metrics.observe(key,'1',decision.userQuote,decision,at);metrics.observe(other,'2',decision.userQuote,decision,at);
  const before=metrics.snapshot(undefined,at),otherBefore=metrics.snapshot(other,at).relationship,ledger=metrics.ledger();
  const q=createGeneratedImageQueue(f.directory),config={enabled:true,model:'gpt-image-2.5-flare',size:'768x1024',quality:'low' as const,dailyLimit:6};
