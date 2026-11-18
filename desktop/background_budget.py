@@ -20,7 +20,7 @@ def budget_paths():
     return lock, roots
 
 
-def foreground_busy(roots, now=None):
+def foreground_busy(roots, now=None, life=False):
     now = time.time() * 1000 if now is None else now
     for root in roots:
         try:
@@ -40,8 +40,20 @@ def foreground_busy(roots, now=None):
                 if channel.is_file():
                     with closing(sqlite3.connect(channel.resolve().as_uri() + '?mode=ro', uri=True, timeout=.05)) as db:
                         if db.execute('SELECT 1 FROM ui_lease WHERE expires>? LIMIT 1', (now,)).fetchone(): return True
-                        if db.execute("SELECT 1 FROM outgoing WHERE status IN ('queued','claimed','ready') LIMIT 1").fetchone(): return True
-                        if db.execute("SELECT 1 FROM incoming WHERE status IN ('pending','processing') LIMIT 1").fetchone(): return True
+                        if life:
+                            # Only unclaimed work on a held account is inert. Claimed work,
+                            # other accounts and active delivery verification still take priority.
+                            for table, waiting, active in [('incoming', 'pending', ('processing', 'processing')),
+                                                           ('outgoing', 'queued', ('claimed', 'ready'))]:
+                                if db.execute(f"""SELECT 1 FROM {table} AS task
+                                    WHERE status IN (?, ?) OR (status=? AND (
+                                        NOT EXISTS (SELECT 1 FROM send_hold WHERE account=task.account)
+                                        OR EXISTS (SELECT 1 FROM channel_pause WHERE account=task.account)))
+                                    LIMIT 1""", (*active, waiting)).fetchone():
+                                    return True
+                        else:
+                            if db.execute("SELECT 1 FROM outgoing WHERE status IN ('queued','claimed','ready') LIMIT 1").fetchone(): return True
+                            if db.execute("SELECT 1 FROM incoming WHERE status IN ('pending','processing') LIMIT 1").fetchone(): return True
             except sqlite3.Error:
                 # A short writer lock should give the chat its turn, too.
                 return True
@@ -65,7 +77,7 @@ def memory_available(path=Path('/proc/meminfo')):
 
 
 @contextmanager
-def background_slot():
+def background_slot(life=False):
     lock, roots = budget_paths()
     lock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with lock.open('a') as stream:
@@ -77,7 +89,7 @@ def background_slot():
             return
         # Existing jobs continue; admission waits for memory and current chat.
         # The lock is independent of UI and never blocks a foreground worker.
-        if foreground_busy(roots) or memory_available() < 384 * 1024 * 1024:
+        if memory_available() < 384 * 1024 * 1024 or foreground_busy(roots, life=life):
             yield None
         else:
             yield stream
@@ -93,12 +105,20 @@ def write_status(directory, **changes):
 
 def run_job(directory, command):
     directory = Path(directory)
+    job = json.loads((directory / 'job.json').read_text())
+    life = job.get('kind') == 'life'
+    latest_start = (job.get('life') or {}).get('latestStartAt') if life else None
     while True:
+        if latest_start is not None and time.time() * 1000 >= latest_start:
+            write_status(directory, state='stopped', phase='心跳排队过时，未调用模型')
+            return 0
         if (directory / 'stop').exists():
             write_status(directory, state='stopped', phase='后台任务在等待资源时已取消')
             return 0
-        with background_slot() as slot:
+        with background_slot(life=life) as slot:
             if slot is not None:
+                if latest_start is not None and time.time() * 1000 >= latest_start:
+                    continue
                 # Keep the lock across the worker. systemd KillMode=control-group
                 # terminates both wrapper and child if the unit is stopped.
                 return subprocess.call(command, pass_fds=(slot.fileno(),))

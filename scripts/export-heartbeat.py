@@ -189,7 +189,7 @@ def parameter_note(entry=None, historical=None):
     return cell(parts)
 
 
-def attempt_cell(attempt, result):
+def attempt_cell(attempt, result, audit=None):
     delta = result.get('delta') or {}
     accepted = attempt['status'] == 'committed'
     parts = [f'模型心跳 · {STATUS.get(attempt["status"], attempt["status"])}']
@@ -203,6 +203,16 @@ def attempt_cell(attempt, result):
         detail = delta.get('detail') or {}
         if detail.get('activity'):
             parts.append(f'拟进行：{detail["activity"]}')
+    if isinstance(delta.get('choices'), list) and accepted:
+        selection = ((audit or {}).get('context') or {}).get('selection') or {}
+        chosen = next((row for row in delta['choices'] if isinstance(row, dict) and row.get('id') == selection.get('id')), {})
+        if selection:
+            parts.append(f'意愿 {selection.get("preference")} × {selection.get("randomFactor")} = {selection.get("weightedScore")}')
+        if chosen.get('id') == 'continue':
+            parts.append('继续原安排')
+        elif chosen.get('outcome'):
+            parts.append('候选结果草案：'+text(chosen['outcome']))
+            parts.append('行动完成后另记事件。')
     activity = delta.get('activity') or {}
     if isinstance(activity, dict) and activity.get('text'):
         parts.append(f'活动提议：{activity["text"]}')
@@ -334,8 +344,8 @@ def render(snapshot, results, now=None):
              '本文件自动覆盖更新，汇总心跳用量和模拟生活事件；指定日期按重生成结果展示。记录变化后约 5 秒同步；查看时重新打开或刷新文件。',
              '只读取服务器已有数据，不调用模型、不发送微信、不改变人格或记忆。生活内容属于角色模拟事件。', '',
              '## 当前运行规则', '',
-             f'- 通道：{backend}；模型：{model}；思考强度：Medium。',
-             '- 每 7 分钟检查状态；模型按需调用，两次至少间隔 45 分钟，每天最多 24 次，睡眠期间不调用。',
+             f'- 通道：{backend}；模型：{model}；思考强度：{runtime.get("reasoningEffort", "low")}。',
+             '- 清醒时每 15 分钟本地检查。白天两次模型判断至少间隔 45 分钟，每天最多 24 次。睡眠每 2 小时判断有没有记得梦。',
              '- 每周一首个心跳检查生成周一至周日的班表，周内固定，不调用模型；停机错过时，在首次恢复检查补齐本周班表。',
              '- 每天 08:00 后按班表细化当天生活意向和可选兴趣，同一天不反复重抽，不额外调用模型；已发生的事实不改写。',
              '- 连续平淡时提供可选的小事线索；仍可继续原安排。具体经历与感受在动作完成后才写入，不把想法当成完成。',
@@ -384,7 +394,8 @@ def render(snapshot, results, now=None):
              '[打开排版表格版](阮阮心跳记录.html)。每项参数按“数值 / 增减 / 原因”展示，表格版在同一格内上下排列。金额单位为元。增减为较上次心跳的变化；首条采样参照本次结算前。',
              '原因只引用已有记录；没有变化写“无变化”，没有保存具体原因写“未单独记录”。心情背景不等于本次变化原因。历史缺失项不回填。',
               '每天按时间顺序展开；整点为时间刻度，实际心跳及完成事件保留到秒。尚未发生的时段只列时间，其余留空。', '']
-    visible = [a for a in attempts if a['day'] not in rebuilds or a['at'] > rebuilds[a['day']]['through']]
+    visible = [a for a in attempts if a['day'] not in rebuilds or rebuilds[a['day']].get('heartbeatReplay')
+               or a['at'] > rebuilds[a['day']]['through']]
     entries = [(a['at'], 'attempt', a) for a in visible]
     entries += [(a['at'], 'proactive', a) for a in snapshot.get('proactive', [])]
     entries += [(row['at'], 'check', row) for row in heartbeats if not row.get('attemptId')]
@@ -398,8 +409,11 @@ def render(snapshot, results, now=None):
         rebuilt = rebuilds.get(day)
         if rebuilt:
             usage = rebuilt.get('usage') or {}
-            lines += [f'本日模拟经历于 {stamp(rebuilt["generatedAt"])} 重生成；重建输入 {usage.get("inputTokens") or 0:,}、'
+            scope = '本日心跳与模拟经历' if rebuilt.get('heartbeatReplay') else '本日模拟经历'
+            lines += [f'{scope}于 {stamp(rebuilt["generatedAt"])} 重生成；重建输入 {usage.get("inputTokens") or 0:,}、'
                       f'输出 {usage.get("outputTokens") or 0:,} Token。', '']
+            if rebuilt.get('heartbeatReplay'):
+                lines += [f'重生成范围截至 {stamp(rebuilt["through"])}（北京时间）。历史心情、体力与生活开销是按当时可用状态模拟的结果，实况账本独立保留。', '']
         base = dt.datetime.fromisoformat(day).replace(tzinfo=ZONE).timestamp() * 1000
         day_entries = [(at, kind, value) for at, kind, value in entries if stamp(at)[:10] == day]
         occupied = {int(at // 1000) for at, _, _ in day_entries}
@@ -421,7 +435,8 @@ def render(snapshot, results, now=None):
                 lines += ['| ' + ' | '.join([label, description] + [''] * (len(headers) - 2)) + ' |']
                 continue
             if kind == 'check':
-                description = cell(['本地心跳检查', '模型调用：无', html.unescape(context_cell(value))])
+                label_type = '重生成本地心跳检查' if value.get('replayedAt') else '本地心跳检查'
+                description = cell([label_type, '模型调用：无', html.unescape(context_cell(value))])
                 entry = value
             elif kind == 'event':
                 description = event_cell(value)
@@ -429,14 +444,18 @@ def render(snapshot, results, now=None):
                                            + [''] * (len(headers) - 2)) + ' |']
                 continue
             else:
-                result = results.get(value['id'], {})
-                description = attempt_cell(value, result)
-                entry, historical = audits.get(value['id']), result.get('metrics')
+                entry = audits.get(value['id'])
+                result = results.get(value['id']) or (entry or {}).get('replayResult') or {}
+                historical = result.get('metrics')
+                description = attempt_cell(value, result, entry)
+                if (entry or {}).get('replayedAt'):
+                    description = cell(['重生成', html.unescape(description)])
                 context = context_cell(entry)
                 if context:
                     description = cell([html.unescape(description), html.unescape(context)])
             note = parameter_note(entry, historical)
-            values, changes, reasons = [values for _, values in parameter_rows(entry, historical, snapshot.get('ledger', []))]
+            ledger = rebuilt.get('simulatedLedger', []) if (entry or {}).get('replayedAt') and rebuilt else snapshot.get('ledger', [])
+            values, changes, reasons = [values for _, values in parameter_rows(entry, historical, ledger)]
             parameters = [' / '.join(part for part in parts if part) for parts in zip(values, changes, reasons)]
             row = [label, cell([html.unescape(description), html.unescape(note)])]
             lines += ['| ' + ' | '.join(row + [cell([value]) for value in parameters]) + ' |']

@@ -36,7 +36,7 @@ export function compactReviewContext(source:ObjectValue,text:string,update?:Char
       selected.sentMedia=state.sentMedia;selected.pendingImages=state.pendingImages;
     }
     context.facts={timezone:facts.timezone,state:selected,notes:facts.notes,facts:facts.facts,
-      recalled:facts.recalled,recent:facts.recent,references:facts.references,
+      recalled:facts.recalled,events:facts.events,recent:facts.recent,references:facts.references,
       ...(cross?{publicContext:facts.publicContext}:{}),
       ...(facts.room?{room:{roomId:facts.room.roomId,focus:facts.room.focus,messages:facts.room.messages}}:{})};
   } else {

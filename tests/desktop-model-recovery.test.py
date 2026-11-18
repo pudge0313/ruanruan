@@ -25,13 +25,13 @@ class ModelRecoveryTests(unittest.TestCase):
         self.geometry = {'X': 72, 'Y': 64, 'WIDTH': 880, 'HEIGHT': 640}
         self.region = {'id': 'mention_candidates', 'x': 132, 'y': 144, 'width': 820, 'height': 420}
         self.delivery = {'id': 'delivery', 'leaseId': 'lease', 'uiLabel': '目标群', 'status': 'ready',
-                         'kind':'text', 'text':'已审核的正文', 'mention': {'username': 'stable-user', 'name': '小J'}}
-        self.settings = {'uiLabel': '目标群', 'kind':'group', 'members': [{'username': 'stable-user', 'name': '小J', 'mentionNames': ['小J', '旧昵称']}]}
+                         'kind':'text', 'text':'已审核的正文', 'mention': {'username': 'stable-user', 'name': '小Q'}}
+        self.settings = {'uiLabel': '目标群', 'kind':'group', 'members': [{'username': 'stable-user', 'name': '小Q', 'mentionNames': ['小Q', '旧昵称']}]}
 
     def response(self, **changes):
         return {'ok': True, 'decision': 'locate', 'screen': 'chat', 'targetMatches': True,
                 'point': {'regionId': 'mention_candidates', 'x': 400, 'y': 540},
-                'observedText': '小J', 'reason': '完整名字的唯一候选', 'elapsedMs': 100,
+                'observedText': '小Q', 'reason': '完整名字的唯一候选', 'elapsedMs': 100,
                 'model':'gpt-6.1-sol', 'provider':'configured-api', **changes}
 
     def bridge(self, _action, _args):
@@ -54,7 +54,7 @@ class ModelRecoveryTests(unittest.TestCase):
             self.assertEqual(snapshot.parent.stat().st_mode & 0o777, 0o700)
             self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
             self.assertEqual(data['geometry'], {'x': 72, 'y': 64, 'width': 880, 'height': 640})
-            self.assertEqual(data['target']['mention']['aliases'], ['小J', '旧昵称'])
+            self.assertEqual(data['target']['mention']['aliases'], ['小Q', '旧昵称'])
             self.assertEqual(data['target']['kind'], 'group')
             self.assertEqual(data['delivery'], {'kind':'text','text':'已审核的正文','sendAttempted':False})
             self.assertEqual(command, ['node', str(recovery.PROJECT / 'dist-desktop/src/desktop/recovery-cli.js')])
@@ -105,11 +105,11 @@ class ModelRecoveryTests(unittest.TestCase):
             self.assertEqual(process.call_count,4)
 
     def test_truncated_native_candidate_still_requires_same_target_prefix_and_allowed_coordinates(self):
-        self.delivery['mention']['name']='漫步者-飞利浦-联想-惠普影音-徐'
+        self.delivery['mention']['name']='测试员-蓝水笔-练习-纸夹样本-乙'
         self.settings['members'][0]['name']=self.delivery['mention']['name']
         self.settings['members'][0]['mentionNames']=[]
         with patch.object(recovery,'bridge_call',side_effect=self.bridge):
-            for label,accepted in [('漫步者-飞利浦-联...',True),('另一个人...',False),('漫步者-飞利浦-联',False)]:
+            for label,accepted in [('测试员-蓝水笔-练...',True),('另一个人...',False),('测试员-蓝水笔-练',False)]:
                 with self.subTest(label=label),patch.object(recovery.subprocess,'run',return_value=self.process(self.response(observedText=label))):
                     result=self.analyze()
                     self.assertEqual(result is not None,accepted)

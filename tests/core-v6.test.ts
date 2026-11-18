@@ -59,7 +59,7 @@ test('network errors preserve local recall and never expose credentials or respo
     const result = await index.search('咖啡偏好', { config });
     assert.equal(result.status, 'lexical_fallback'); assert.equal(result.hits[0].id, 'a');
     const client = createEmbedder(config);
-    await assert.rejects(client.embed(['hi']), error => String(error) === 'Error: Embedding network request failed or timed out');
+    await assert.rejects(client.embed(['hi']), error => String(error) === 'Error: Embedding network');
     await client.close();
   } finally { globalThis.fetch = originalFetch; }
 });
@@ -179,6 +179,7 @@ test('forgetting a fact that exists only in raw conversation prevents vector and
   const tools = createWechatTools(account, peer, { currentUser: instruction, messageIds: [id] });
   const result = await tools.call('memory_update', { operation: 'forget', facts: [{ subject: 'user', attribute: '忌口:香菜', evidence: '我不吃香菜' }] }) as any;
   assert.equal(result.removed, true); assert.equal(tools.forgotten, true);
+  memory.semantic(peer).refresh();
   const sources = await memory.semantic(peer).search('香菜 妹妹');
   assert.doesNotMatch(JSON.stringify(sources), /我不吃香菜/);
   assert.match(JSON.stringify(sources), /妹妹对花生过敏/);

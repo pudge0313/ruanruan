@@ -14,7 +14,7 @@ const SESSIONS_DIR = join(DATA_DIR, 'sessions');
 export type ExecutionMode = 'plan' | 'workspace' | 'danger';
 export type SessionState = 'idle' | 'processing';
 export const THREAD_FIELDS = ['threadId', 'contextLlm', 'memoryVersion', 'memoryTurns', 'contextTokens', 'contextWindow',
-  'contextModel', 'contextChars', 'rotateBeforeNext', 'lastHandoffAt', 'developerInstructionsHash', 'lastCompactionTokens', 'characterContext','memoryToolsVersion','threadFeedback'] as const;
+  'contextModel', 'contextChars', 'rotateBeforeNext', 'lastHandoffAt', 'developerInstructionsHash', 'lastCompactionTokens', 'characterContext','contextEpoch','memoryWindow','memoryToolsVersion','threadFeedback'] as const;
 export function workSession(session: Session): Session {
   const result = { ...session, ...Object.fromEntries(THREAD_FIELDS.map(key => [key, session.workContext?.[key]])) };
   delete result.workContext;
@@ -30,6 +30,8 @@ export function acceptThread(session: Session, result: Session, work = false) {
 export interface Session {
   threadFeedback?:import('./thread-continuity.js').ThreadFeedback;
   retiredThreadId?:string;
+  contextEpoch?: number;
+  memoryWindow?: import('./memory-window.js').MemoryWindow;
   characterContext?: import('./turn-context.js').CharacterContextSnapshot;
   chatContext?: ChatContext;
   chatMode?: 'companion' | 'assistant';

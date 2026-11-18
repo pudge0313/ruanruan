@@ -29,7 +29,7 @@ export function boundedRecall<T extends Record<string, any>>(material: T, limit 
   const result = structuredClone(material);
   const lists = [result.history, result.handoff, result.ownLife, result.notes,
     result.publicContext?.rooms, result.messages, result.roomHistory?.messages,
-    result.semantic?.hits, result.facts].filter(Array.isArray) as unknown[][];
+    result.semantic?.hits, result.recalled, result.events, result.facts].filter(Array.isArray) as unknown[][];
   for (const list of lists) {
     while (list.length && JSON.stringify(result).length > limit) { list.pop(); Object.assign(result, { truncated:true }); }
   }

@@ -1,5 +1,7 @@
 import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DATA_DIR } from './constants.js';
+import { createLifeStore, LIFE_REQUEST_MS } from './character-life.js';
 import { readJob, writeStatus, jobDir, stopRequested, pendingInput, hasUnconsumedChatInput, requestUiPreflight, clearUiPreflight, type JobStatus } from './jobs.js';
 import { createConversationStore } from './conversation.js';
 import { createMemoryStore, createWorkMemoryStore } from './memory.js';
@@ -38,8 +40,12 @@ try {
       : await updateCli(jobDir(id), progress), commands: [], fileChanges: [] };
   } else if (job.kind === 'consolidate' || job.kind === 'life') {
     if (!job.options) throw new Error('缺少记忆整理参数');
+    if (job.kind === 'life' && (!job.life || stopRequested(id) ||
+      !createLifeStore(join(DATA_DIR, 'character-life')).canEvaluate(job.life))) {
+      throw new Error('心跳已过时或生活状态已变化，未调用模型');
+    }
     progress(job.kind === 'life' ? '正在后台推进人物生活' : '正在后台整理已送达的对话');
-    result = await (job.kind === 'life' ? runLife : runCodex)({ ...job.options, signal: controller.signal, timeoutMs: 120000 });
+    result = await (job.kind === 'life' ? runLife : runCodex)({ ...job.options, signal: controller.signal, timeoutMs: LIFE_REQUEST_MS });
   } else if (job.kind === 'compact') {
     const socket = process.env.WCB_CODEX_RUNTIME_SOCKET;
     if (!job.options || !socket) throw new Error('后台压缩需要常驻运行时');
@@ -58,6 +64,7 @@ try {
     if (stopRequested(id)) controller.abort();
     progress('正在分析任务');
     result = await runConversationTurn({ ...job.options, timeoutMs: 0, signal: controller.signal,
+      idleTimeoutMs: job.options.profile === 'work' ? 180000 : undefined,
       isSuperseded: ids => hasUnconsumedChatInput(job, ids),
       nextInput: job.options.profile === 'companion' ? () => pendingInput(id, attemptedInputIds) : undefined,
       onInputAccepted: ids => {
@@ -76,6 +83,7 @@ try {
           : event.phase === 'failed' ? '接话判断失败，保留消息' : event.shouldReply ? '准备生成回复' : '本轮继续旁听');
         if (event.type === 'chat.capacity_retry') progress('模型暂时繁忙，正在新会话接续当前消息');
         if (event.type === 'chat.deadline') progress('本轮处理超时，正在取消并保留消息');
+        if (event.type === 'work.no_progress') progress('任务长时间没有进展，正在请求中止');
         if (event.type === 'chat.persona_review') progress(event.phase === 'repairing'
           ? '正在调整人物表达' : event.phase === 'approved' ? '人物表达检查完成' : '正在检查人物表达');
         if (['item.started', 'item.completed'].includes(event.type) && ['command_execution', 'file_change'].includes(event.item?.type)) executionStarted = true;

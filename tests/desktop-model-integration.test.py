@@ -49,10 +49,10 @@ class ModelIntegrationTests(unittest.TestCase):
             'ownerVisible': True, 'sendButtons': [self.send_point], 'capturedAt': time.monotonic(),
             'fullInspection': True, 'timing': {}}
         self.proof = {'serverId': 'confirmed-server-id', 'text': '你好呀', 'conversationUsername': 'fixture@chatroom'}
-        self.member = {'username': 'target-member', 'name': '小J'}
+        self.member = {'username': 'target-member', 'name': '小Q'}
         self.roster = [self.member, {'username': 'other-member', 'name': '小潘'}]
         self.mention = None
-        self.chip = '@小J\u2005'
+        self.chip = '@小Q\u2005'
         self.editor = ''
         self.trace = []
         self.verify_count = 0
@@ -90,7 +90,7 @@ class ModelIntegrationTests(unittest.TestCase):
         result = {'decision': 'retry', 'screen': 'chat', 'targetMatches': True,
             'observedText': self.settings['uiLabel'], 'point': None, 'reason': '离线识别结果'}
         if stage == 'mention':
-            result.update(decision='locate', observedText='小J',
+            result.update(decision='locate', observedText='小Q',
                 point={'regionId': 'mention_candidates', 'x': self.mention_point[0], 'y': self.mention_point[1]})
         elif stage == 'inspect':
             result.update(decision='locate', observedText='钓友群（24）',
@@ -102,7 +102,7 @@ class ModelIntegrationTests(unittest.TestCase):
         if method == 'blank':
             return {'blank': True}
         if method == 'prepare':
-            return {'mention': self.mention, 'mentionNames': ['小J'] if self.mention else [],
+            return {'mention': self.mention, 'mentionNames': ['小Q'] if self.mention else [],
                 'mentionMembers': self.roster}
         if method == 'ocr':
             if self.ocr_error:
@@ -177,7 +177,7 @@ class ModelIntegrationTests(unittest.TestCase):
                     'model context must use the current prepare.mentionMembers roster')
                 actions = [call.args[0] for call in self.control.call_args_list]
                 self.assertLess(actions.index('read_composer'), actions.index('append_composer'))
-                self.assertEqual(self.editor, '@小J\u2005你好呀')
+                self.assertEqual(self.editor, '@小Q\u2005你好呀')
                 self.assertEqual(len(self.send_clicks()), 1)
                 self.assertEqual(self.receipts()[-1]['database'], self.proof)
 

@@ -24,7 +24,7 @@ import { createRecallEvidence } from './memory-evidence.js';
 
 export const WECHAT_TOOL_SPECS = [
   { type: 'function', name: 'memory_recall', description: '按人物和主题检索事实、交流及实际微信原话。群聊查本群，私聊可接续双方参与过的公开群话题；需要某个群的前文可填room名称。按主体、陈述者、有效时间、计划/转述和来源判断，不按最新日期直接覆盖。',
-    inputSchema: { type: 'object', properties: { query: { type: 'string' },room:{type:'string',description:'私聊接续时可指定双方共同群的群名或ID'} }, required: ['query'], additionalProperties: false } },
+    inputSchema: { type: 'object', properties: { query: { type: 'string' },room:{type:'string',description:'私聊接续时可指定双方共同群的群名或ID'}, at:{type:'string',description:'查询当时有效的事实，ISO日期时间'}, includeHistory:{type:'boolean',description:'查看历史版本及已取消事件；不能当作当前状态'} }, required: ['query'], additionalProperties: false } },
   { type: 'function', name: 'character_scene', description: '查看阮阮的角色相册，按当前语境描述场景、动作或穿搭来挑照片或视频。照片和视频用于表达阮阮的角色生活，subject.relation=self表示画面里就是你。按已建立的情境选图；没有既定近况时可结合候选建立简单的角色场景，用配文表达并接续。provenance只说明文件现实来源，普通生活交流无需复述，也不否定虚构场景。默认优先未发过的，同等匹配随机；all_sent表示当前主题已用尽，可以换相关主题找，cycling表示同类型已全部发过正轮换。只有用户明确要重发某张/某段时提供replayAssetId。空查询查看其他画面。选择本轮返回的[[ASSET:编号]]交由微信发送。',
     inputSchema: { type: 'object', properties: { query: { type: 'string' }, kind: { type: 'string', enum: ['image', 'video'], description: '照片选image，视频选video；两者都可时省略。视频直接发送原文件，不是截帧。' },
       selection: {type:'string',enum:['match','random'],description:'具体场景用match，随便分享或换一个用random；query保留想要的主题，无主题可为空。随机推荐已由工具打散，recommendedAssetId可以直接采用。'},
@@ -42,6 +42,8 @@ export const MEMORY_WRITE_SPEC = { type: 'function', name: 'memory_update',
       id: { type: 'string' }, subject: { type: 'string' }, attribute: { type: 'string' }, evidence: { type: 'string' },
       value:{type:'string',description:'简短规范值，原话另外保留；常住地、临时所在地是不同属性'},
       assertion:{type:'string',enum:['fact','plan','reported','uncertain']},validFrom:{type:'string'},validTo:{type:'string'},
+      importance:{type:'number',minimum:0,maximum:1,description:'记忆的重要程度，明确要求记住默认较高；不等于可信度'},
+      changeKind:{type:'string',enum:['update','correction']},expectedRevision:{type:'integer'},
       supersedes:{type:'string',description:'确实更正同一事实时引用已检索到的事实ID；转述和计划不覆盖本人事实'},
       topics:{type:'array',items:{type:'string'},maxItems:8},stable:{type:'boolean',description:'是否长期有效的约束，如饮食限制；临时活动为false'} },
       required: ['subject', 'attribute', 'evidence'], additionalProperties: false } } },
@@ -189,6 +191,9 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
       }
       if (!args || typeof args.query !== 'string' || args.query.length > 2000) throw new Error('查询必须是2000字以内的文本');
       if (name === 'memory_recall') {
+        if (args.at !== undefined && (typeof args.at !== 'string' || !Number.isFinite(Date.parse(args.at)))) throw Error('at需要有效的ISO日期时间');
+        if (args.includeHistory !== undefined && typeof args.includeHistory !== 'boolean') throw Error('includeHistory需要boolean');
+        const historical = args.includeHistory ?? (!args.at && /以前|之前|过去|当时|历史|上次|改期|取消|原来/iu.test(args.query));
         let roomHistory:RoomSnapshot|undefined;
         if(options.roomId) {
           const identities=createIdentityStore(options.memoryRoot);
@@ -215,9 +220,10 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
           });
         for (const row of messages) recalledSourceIds.add(row.id);
         for (const doc of semantic?.hits ?? []) for (const id of doc.sourceIds) recalledSourceIds.add(id);
-        return recalledMemory.capture(args.query, { semantic,roomHistory,publicContext, facts:memory.recallFacts(args.query,scopes),
+        return recalledMemory.capture(args.query, { semantic,roomHistory,publicContext, facts: args.at || historical ? memory.factContext.store.search({ scopes: [memory.factContext.scope, ...scopes], query: args.query, at: args.at, includeHistory: historical, limit: 8 }) : memory.recallFacts(args.query,scopes),
+          events: memory.recallEvents(args.query,historical).map(event => ({ ...event, ...(historical ? { history: memory.events.history(event.id, memory.factContext.scope) } : {}) })),
           notes: memory.recall(args.query).filter(note => note.kind !== 'task'),
-          ownLife: memory.life.recall(args.query),
+          ownLife: memory.life.recall(args.query,memory.dir),
           handoff: rankMemories(state.handoff ? [{ id: 'handoff', kind: 'task', text: state.handoff }] : [], args.query)
             .slice(0, 1).map(row => ({ text: row.text.slice(0, 4000), source: 'saved_summary', delivery: 'legacy_not_verified' })),
           history: memory.searchHistory(args.query),

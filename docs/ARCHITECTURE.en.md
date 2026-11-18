@@ -43,7 +43,8 @@ flowchart TD
     UI --> SEND["Send once through the client"]
     SEND --> RECEIPT{"New outgoing record matches target, text/media, mentions and server ID?"}
     RECEIPT -->|Yes| DONE["Persist sent receipt and actual delivery"]
-    RECEIPT -->|Unconfirmed| HOLD["Hold and inspect; do not automatically resend"]
+    RECEIPT -->|Verified image, no exact receipt| PEND["Keep this image pending, continue the queue"]
+    RECEIPT -->|Other uncertain delivery| HOLD["Hold for inspection"]
     classDef remote fill:#f3e8ff,stroke:#7e22ce,color:#3b0764,stroke-width:2px;
     classDef local fill:#eff6ff,stroke:#2563eb,color:#172554;
     classDef held fill:#fff7ed,stroke:#c2410c,color:#7c2d12;
@@ -110,9 +111,10 @@ Role examples are in [character-models.example.json](../character-models.example
 
 | Role | Model | Reasoning effort | Service tier |
 | --- | --- | --- | --- |
-| Generation | `gpt-6-sol` | `low` | `default` |
-| Review | `gpt-6-sol` | `low` | `default` |
-| Text revision | `gpt-6.1-sol` | `medium` | `default` |
+| Participation (M0, API) | `gpt-5.6-luna` | `none` | `default` |
+| Generation | `gpt-6-luna` | `none` | `fast` |
+| Review | `gpt-6-luna` | `none` | `fast` |
+| Text revision | `gpt-6-luna` | `none` | `fast` |
 
 Life, consolidation, ASR, embeddings, image generation and code repair have their own configuration. Do not assume every request uses the same credentials or bill. Usage comes from provider-reported tokens, cached tokens and raw usage; missing usage remains unknown and costs are not inferred without prices.
 
@@ -126,7 +128,7 @@ Only one heavy background job is admitted at a time. Admission now covers genera
 
 The verified WeChat source directory is mounted read-only, and the reader container has no network. OCR runs independently without a remote OCR API. The official visible client, shared UI lock and durable lease govern sending. Browser interaction holds the same lock until the last interactive connection closes. Inspect in-flight jobs after takeover; automatic replay is not guaranteed.
 
-Systemd and local backoff recover process faults. Cursors, queues and receipts reduce missed intake and duplicate delivery without guaranteeing unattended recovery at every interruption point. Account verification, logout and uncertain sends stay held for human inspection. Duplicate prevention does not guarantee freedom from platform account restrictions.
+Systemd and local backoff recover process faults. Cursors, queues and receipts reduce missed intake and duplicate delivery without guaranteeing unattended recovery at every interruption point. Account verification and ambiguous send state stay held for inspection. A verified image without an exact receipt can remain pending on its own. Login recovery can be enabled for the remembered account. Duplicate prevention does not guarantee freedom from platform account restrictions.
 
 Backups use SQLite's backup API and manifest verification for individually consistent databases, not one transaction across every database. Restore drills write to new directories. Keep credentials, chats, private assets and backups out of the repository.
 
@@ -142,4 +144,4 @@ Backups use SQLite's backup API and manifest verification for individually consi
 
 ## Databases and release scope
 
-This page describes V1.1.0. Database files are not shipped; see [DATABASE.en.md](DATABASE.en.md) for schemas and initialization. The proposed decay, cross-day event alignment and cross-event summary redesign is not implemented yet.
+V1.2.0 keeps the SQLite, FTS5 and sqlite-vec stack. The read path retrieves scoped candidates and checks current source versions. Background work updates event versions, source-linked summaries and indexes. [Database schemas](DATABASE.en.md)

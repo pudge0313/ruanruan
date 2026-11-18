@@ -61,6 +61,19 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(sum(row['cachedInputTokens'] for row in report['rows']),180)
         self.assertTrue(all(row['cacheWriteInputTokens'] is None for row in report['rows']))
 
+    def test_replayed_heartbeats_and_dreams_are_counted_on_the_actual_api_day(self):
+        path=self.root/'character-life/life.sqlite3'
+        path.parent.mkdir()
+        with sqlite3.connect(path) as db:
+            for table in ('attempts','dream_attempts'):
+                db.execute(f'CREATE TABLE {table}(id TEXT,at INTEGER,status TEXT,usage TEXT)')
+                db.execute(f'INSERT INTO {table} VALUES(?,?,?,?)',(table,self.at-86_400_000,'committed',
+                    json.dumps({'inputTokens':100,'outputTokens':10,'provider':'api','replayRecordedAt':self.at})))
+        self.assertEqual(usage.export_day('2026-11-05',[self.root])['records'],0)
+        rows=usage.export_day(self.day,[self.root])['rows']
+        self.assertEqual([row['stage'] for row in rows],['life_replay','life_replay'])
+        self.assertEqual(sum(row['inputTokens'] for row in rows),200)
+
     def test_asr_duration_and_unknown_visual_are_preserved_without_inventing_tokens(self):
         self.write('logs/visual-usage/v.json',{'id':'v','at':self.at,'provider':'api','model':'vision','status':'unknown'})
         path=self.root/'voice-transcription/cache.sqlite3';path.parent.mkdir()

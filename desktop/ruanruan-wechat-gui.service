@@ -4,6 +4,7 @@ After=docker.service ruanruan-wechat-direct.service
 Requires=docker.service ruanruan-wechat-direct.service
 
 [Service]
+EnvironmentFile=/etc/ruanruan/desktop-network.env
 Type=simple
 WorkingDirectory=/PATH/TO/ruanruan/desktop
 ExecStart=/usr/bin/docker compose -f compose.yaml up --no-color --abort-on-container-exit

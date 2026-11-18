@@ -5,7 +5,7 @@ export interface FactScope { subject: string; attribute: string }
 export interface AtomicFact extends FactScope {
   id?: string; evidence: string; value?: string;
   assertion?: 'fact'|'plan'|'reported'|'uncertain'; validFrom?:string; validTo?:string;
-  supersedes?:string; topics?:string[]; stable?:boolean;
+  supersedes?:string; topics?:string[]; stable?:boolean; importance?:number; changeKind?:'update'|'correction'; expectedRevision?:number;
 }
 export interface ForgottenFact { id: string; text: string; at: string; fact?: FactScope }
 export function factScope(value: any): FactScope {

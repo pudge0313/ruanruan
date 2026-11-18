@@ -1,20 +1,22 @@
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DATA_DIR } from './constants.js';
-import { createLifeStore, lifeOptions, LIFE_TICK_MS } from './character-life.js';
-import { atomicWrite, createJob, inspectJob, isTerminal, launchJob, readJob, stopRequested } from './jobs.js';
+import { createLifeStore, lifeDeadline, lifeOptions, LIFE_TICK_MS } from './character-life.js';
+import { atomicWrite, createJob, inspectJob, isTerminal, launchJob, readJob, requestStop, stopRequested } from './jobs.js';
 import { loadPersonaSnapshot } from './persona.js';
 import { logger } from './logger.js';
 import { createHeartbeatLog } from './life-heartbeat-log.js';
 import { beijingTime } from './life-day-plan.js';
 import {readSleepStatus,SLEEP_HEARTBEAT_MS} from './sleep-policy.js';
+import { lifeRuntime } from './life-runtime.js';
 
 const defaultJobs = { create: createJob, inspect: inspectJob, launch: launchJob, read: readJob, stopped: stopRequested };
+type SchedulerJobs = typeof defaultJobs & { cancel?: (id: string) => void };
 export const LIFE_ACCOUNT_ID = 'character:ruanruan';
 
 // Owned by the character, not a WeChat account/session. The service holds a
 // process lock; SQLite claim/settle also arbitrate concurrent world updates.
-export function createLifeScheduler(directory = DATA_DIR, jobs = defaultJobs, clock = Date.now) {
+export function createLifeScheduler(directory = DATA_DIR, jobs: SchedulerJobs = { ...defaultJobs, cancel: requestStop }, clock = Date.now) {
   const folder = join(directory, 'character-life');
   const cwd = join(folder, 'workspace');
   mkdirSync(cwd, { recursive: true, mode: 0o700 });
@@ -44,16 +46,21 @@ export function createLifeScheduler(directory = DATA_DIR, jobs = defaultJobs, cl
       const job = jobs.read(id);
       if (job.kind !== 'life' || !job.life) throw new Error('Heartbeat checkpoint does not reference a life job');
       const status = jobs.inspect(id);
+      const now = clock();
+      const cutoff = status.state === 'pending' ? job.life.latestStartAt ?? lifeDeadline(job.life) : lifeDeadline(job.life);
       if (!isTerminal(status)) {
-        const interval=readSleepStatus(folder,clock()).sleeping?SLEEP_HEARTBEAT_MS:LIFE_TICK_MS;
-        const record = enabled && audit(() => heartbeatLog.due(clock(), interval));
+        if ((!enabled || now >= cutoff) && !jobs.stopped(id)) jobs.cancel?.(id);
+        const interval = readSleepStatus(folder, now).sleeping ? SLEEP_HEARTBEAT_MS : LIFE_TICK_MS;
+        const record = enabled && audit(() => heartbeatLog.due(now, interval));
         const before = record ? audit(() => heartbeatLog.capture()) : null;
-        if (enabled) life.tick(clock());
-        if (record) audit(() => heartbeatLog.record(clock(), before ?? null));
-        return { delayMs: 1000, activeJobId: id };
+        if (record) {
+          life.tick(now);
+          audit(() => heartbeatLog.record(now, before ?? null, undefined, status.phase));
+        }
+        return { delayMs: Math.max(1_000, Math.min(5_000, cutoff - now)), activeJobId: id };
       }
       const before = audit(() => heartbeatLog.capture());
-      const result = status.result ?? { replyText: '', commands: [], fileChanges: [] };
+      const result = status.result ?? { replyText: '', commands: [], fileChanges: [], error: status.phase };
       const canCommit = enabled && status.state === 'completed' && !!status.result && !jobs.stopped(id);
       let committed = false;
       try { committed = life.settle(job.life, result, canCommit, clock()); }
@@ -72,7 +79,8 @@ export function createLifeScheduler(directory = DATA_DIR, jobs = defaultJobs, cl
     const before = audit(() => heartbeatLog.capture());
     // The weekly roster is established locally even while another heartbeat
     // is active; after 08:00 its shift guides today's optional activities.
-    const batch = readSleepStatus(folder,clock()).sleeping?life.claimSleep(clock()):life.claim(clock(), version === 'ruanruan-core-v6',true);
+    const batch = readSleepStatus(folder,clock()).sleeping ? life.claimSleep(clock())
+      : life.claim(clock(), version === 'ruanruan-core-v6', true, lifeRuntime(directory).experienceVersion ?? 1);
     if (!batch) {
       audit(() => heartbeatLog.record(clock(), before ?? null));
       return { delayMs: life.heartbeatDelay(clock()) };

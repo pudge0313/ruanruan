@@ -24,7 +24,7 @@ function sqlite(path: string, action: (db: DatabaseSync) => void) {
 }
 function fixture(name: string) {
   const directory = join(root, name), now = Date.now() - 10_000;
-  const identity = createIdentityStore(directory).observe({ platform: 'wechat', channelAccountId: 'bot', actorId: 'target' }, [{ name: '小J', kind: 'nickname' }]);
+  const identity = createIdentityStore(directory).observe({ platform: 'wechat', channelAccountId: 'bot', actorId: 'target' }, [{ name: '小Q', kind: 'nickname' }]);
   const target = { personId: identity.id, platform: 'wechat' as const, channelAccountId: 'bot', actorId: 'target',
     storageAccountId: 'group-account', peerId: 'room-peer', roomId: 'room@chatroom', roomDirectory: join(directory, 'rooms'), relatedRoomEventIds: ['related-out'] };
   const journal = createConversationStore(target.storageAccountId, target.peerId, directory);
@@ -37,7 +37,7 @@ function fixture(name: string) {
   const events = [{ id: 'target-old', at: now, actorId: 'target', text: '你为什么不理我' },
     { id: 'other-old', at: now, actorId: 'other', text: '我不吃香菜' },
     { id: 'related-out', at: now, actorId: 'bot', self: true, text: '我还烦着他呢' },
-    { id: 'mention-old', at: now, actorId: 'other', mentions: ['target'], text: '@小J 她不理你' }];
+    { id: 'mention-old', at: now, actorId: 'other', mentions: ['target'], text: '@小Q 她不理你' }];
   sqlite(join(target.roomDirectory, 'rooms.sqlite3'), db => {
     db.exec('CREATE TABLE events(id TEXT PRIMARY KEY,room TEXT,at INTEGER,value TEXT)');
     for (const event of events) db.prepare('INSERT INTO events VALUES(?,?,?,?)').run(event.id, target.roomId, event.at, JSON.stringify(event));

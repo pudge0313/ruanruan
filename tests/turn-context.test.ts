@@ -30,7 +30,7 @@ test('state patches carry current numeric values and removals; new threads and c
   assert.equal((original.state.life as any).metrics.energy, 80, 'rendering must not mutate saved state');
 });
 
-test('ordinary replies avoid semantic retrieval while explicit recollection carries its evidence', async () => {
+test('substantive replies recall by default, acknowledgements skip it, and explicit recollection carries evidence', async () => {
   const memory = createMemoryStore('recall-policy');
   const session: Session = { workingDirectory: root, state: 'idle' };
   let retrievals = 0;
@@ -39,13 +39,15 @@ test('ordinary replies avoid semantic retrieval while explicit recollection carr
     personaContext: { version: 'ruanruan-core-v6', fingerprint: 'fixture', files: [], bytes: 1 },
     conversation: { accountId: 'recall-policy', peerId: 'owner', messageIds: [] } };
   await runWithMemory(options, session, memory, () => {}, async () => ({ replyText: '怎么啦', threadId: 'test', commands: [], fileChanges: [] }));
-  assert.equal(retrievals, 0);
+  assert.equal(retrievals, 1);
+  await runWithMemory({ ...options, prompt: '好的' }, session, memory, () => {}, async () => ({ replyText: '嗯', threadId: 'test', commands: [], fileChanges: [] }));
+  assert.equal(retrievals, 1);
   await runWithMemory({ ...options, prompt: '你还记得上次的约定吗' }, session, memory, () => {}, async call => {
     assert.match(call.prompt, /周六约了钓鱼/);
     assert.equal(call.turnFacts?.recalled?.length, 1);
     return { replyText: '周六钓鱼', threadId: 'test', commands: [], fileChanges: [] };
   });
-  assert.equal(retrievals, 1);
+  assert.equal(retrievals, 2);
   assert.equal(needsPastMemory('看看这张图'), false);
   assert.equal(needsPastMemory('最早我们是怎么认识的啊'),true);
   assert.equal(needsPastMemory('咱俩怎么加上的'),true);
@@ -98,6 +100,7 @@ test('incremental recall invalidates corrected source text and profile, but not 
   const memory = createMemoryStore('source-revision');
   const first = journal.record('in', { message_id: 'first', item_list: [{ type: 1, text_item: { text: '我喜欢香菜' } }] }, Date.now(), undefined, 'companion');
   const revision = journal.sourceRevision();
+  memory.semantic('owner').refresh();
   assert.match(JSON.stringify((await memory.semantic('owner').search('香菜')).hits), /我喜欢香菜/);
   journal.annotateReceivedMedia(first, [{ subject: { relation: 'self' } }]);
   journal.record('in', { message_id: 'second', item_list: [{ type: 1, text_item: { text: '你好' } }] }, Date.now(), undefined, 'companion');
@@ -105,6 +108,8 @@ test('incremental recall invalidates corrected source text and profile, but not 
   const db = new DatabaseSync(journal.path);
   try { db.prepare('UPDATE messages SET text=? WHERE id=?').run('我不喜欢香菜', first); } finally { db.close(); }
   assert.ok(journal.sourceRevision() > revision);
+  assert.doesNotMatch(JSON.stringify((await memory.semantic('owner').search('香菜')).hits), /我喜欢香菜/);
+  memory.semantic('owner').refresh();
   assert.match(JSON.stringify((await memory.semantic('owner').search('香菜')).hits), /我不喜欢香菜/);
   journal.setProfile([first], 'control');
   assert.doesNotMatch(JSON.stringify((await memory.semantic('owner').search('香菜')).hits), /我不喜欢香菜/);

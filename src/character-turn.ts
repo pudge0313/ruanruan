@@ -68,7 +68,8 @@ export function createCharacterTurnStore(directory: string) {
   }
   function commit(update: CharacterUpdate | undefined, messages: ConversationMessage[], memory: {
     continuity: { validate: Function; commit: Function; meta: Function };
-    relationship: { validate: Function; commit: Function }; life: { followSpokenActivity: Function; observeDialogue: Function; observePlan?:Function };
+    relationship: { validate: Function; commit: Function }; dir?:string;
+    life: { followSpokenActivity: Function; observeDialogue: Function; observePlan?:Function };
   }) {
     const stats = { stances: 0, states: 0, relationships: 0, rejected: 0 };
     const rows = messages.filter(row => row.profile === 'companion');
@@ -102,8 +103,8 @@ export function createCharacterTurnStore(directory: string) {
       if (!reply) throw new Error('Undelivered state');
       const valid = memory.continuity.validate([{ ...entry, evidence: entry.replyQuote, messageId: reply.id }], rows);
       memory.continuity.commit(valid, memory.continuity.meta().through ?? 0);
-      if (entry.key === 'activity') memory.life.followSpokenActivity(valid[0]);
-      if (entry.key === 'plan') memory.life.observePlan?.({...valid[0],scope:directory});
+      if (entry.key === 'activity') memory.life.followSpokenActivity({...valid[0],scope:memory.dir ?? directory});
+      if (entry.key === 'plan') memory.life.observePlan?.({...valid[0],scope:memory.dir ?? directory});
       stats.states++;
     });
     for (const entry of update.relationship ?? []) apply(() => {

@@ -59,7 +59,7 @@ export function createFactContext(accountId:string,directory:string,person?:Pers
     const rows=[...related.flatMap(id=>store.constraints({scopes,subjectIds:[id],limit:2})),
       ...store.constraints({scopes,subjectIds,limit:4}),
       ...store.search({scopes,subjectIds,query,limit}),...store.search({scopes,query,limit:4})];
-    return [...new Map(rows.map(row=>[row.id,row])).values()].slice(0,limit);
+    return [...new Map(rows.map(row=>[row.id,row])).values()].filter(row => row.stable || row.strength >= 0.08).slice(0,limit);
   }
   return {store,scope,ownSubject,speaker,resolve,subject,relevant,relatedPeople};
 }

@@ -2,6 +2,14 @@
 
 [简体中文](../CHANGELOG.md) | **English**
 
+## V1.2.0 — 2026-11-18
+
+- Memory now tracks fact validity and strength independently, aligns rescheduled events across days and invalidates summaries when their sources change. Index maintenance runs in the background.
+- Heartbeats can resume a storyline when its place and time fit. A thread waits for new evidence or a due step before advancing again.
+- Unmatched image receipts can be reconciled without blocking later deliveries when the sender verifies the target and cleared editor. Ordinary text needs one fewer desktop-control round trip.
+- An optional daily timer removes this project’s reader/OCR workers after at least 24 hours stopped. The public desktop network templates take the subnet from the deployment environment.
+- The gallery now shows three private-chat exchanges. See the [validation results](VALIDATION-1.2.0.en.md) and the [Windows GUI backlog](ROADMAP.en.md).
+
 ## V1.1.0 — 2026-11-17
 
 This release publishes the current Ruanruan source snapshot. The repository remains ruanruan. Software and persona editions are independent: V2 stays active and V1 remains available.
@@ -42,6 +50,6 @@ This release publishes the current Ruanruan source snapshot. The repository rema
 Initial public source release: official Linux WeChat intake and GUI sending, persona generation/review, evidence-linked memory, media, life state, manual takeover and deployment documentation.
 
 
-## Validation
+## V1.1.0 validation
 
 Compilation and empty-database initialization passed. TypeScript: 621/629 passed, with eight failures retained; script checks: 14/14; selected Python checks: 80/80. This is a source snapshot with known failures, not an all-green release. See [validation details](VALIDATION-1.1.0.md).

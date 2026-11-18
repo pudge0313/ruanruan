@@ -27,7 +27,7 @@ PERSONA_ROOT=Path(__file__).resolve().parents[1]/'personas/ruanruan'
 SECRET_KEYS={'apikey','apitoken','bottoken','contexttoken','jobcontexttoken','accesstoken',
              'refreshtoken','idtoken','token','password','passwd','secret','clientsecret',
              'secretkey','privatekey','authorization','cookie','credentials','aeskey'}
-APP_PATHS=['message-queue.json','sessions','identities.sqlite3','people','memory','memory-facts.sqlite3',
+APP_PATHS=['message-queue.json','sessions','identities.sqlite3','people','memory','memory-facts.sqlite3','memory-events.sqlite3',
            'person-memory-resets.json','conversations','jobs','manual-deliveries','media-fingerprints',
            'media-state','generated-images','retired-threads','thread-archives.jsonl',
            'runtime-notifications.json','runtime-notices','voice-transcription','logs/visual-usage','providers','character-life','GENERATE.md','REVIEW.md']

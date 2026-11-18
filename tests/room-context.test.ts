@@ -40,7 +40,7 @@ test('textual @ keeps active speakers in the conversation without waking unrelat
  const event=(id:string,text:string,actorId='a'):RoomEvent=>({id,roomId:'r@chatroom',roomName:'群',actorId,actorName:actorId,self:false,at:now,text,kind:'text',mentions:[]});
  assert.equal(rooms.consider(event('start','你好'),true,now),'direct');
  const restored=createRoomStore(dir);
- for(const [i,text] of ['邮箱是 hello@example.com','@_@ 看晕了','@阮阮\u2005你看下今天晚上鱼情怎么样','复制的 @小J 只是正文'].entries()) {
+ for(const [i,text] of ['邮箱是 hello@example.com','@_@ 看晕了','@阮阮\u2005你看下今天晚上鱼情怎么样','复制的 @小Q 只是正文'].entries()) {
   const at=now+(i+1)*60_000;
   assert.equal(restored.consider(event('other-'+i,text,'b'),false,at),undefined);
   assert.equal(restored.consider(event('text-'+i,text),false,at),'ambient',text);
@@ -80,7 +80,7 @@ test('asking Ruanruan to add a mentioned member reaches the model without activa
  const rooms=createRoomStore(dir),now=1000000;
  const event:RoomEvent={id:'start',roomId:'r@chatroom',roomName:'群',actorId:'a',actorName:'测试哥',self:false,at:now,text:'你好',kind:'text'};
  rooms.consider(event,true,now);
- const request={...event,id:'add-friend',at:now+1000,text:'你加 @小J 他好友，他有事找你',mentions:['b']};
+ const request={...event,id:'add-friend',at:now+1000,text:'你加 @小Q 他好友，他有事找你',mentions:['b']};
  rooms.record(request);
  assert.equal(rooms.consider(request,false,now+1000),'ambient');
  assert.deepEqual(rooms.snapshot('r@chatroom').messages[0].mentions,['b']);

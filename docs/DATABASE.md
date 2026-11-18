@@ -2,7 +2,7 @@
 
 **简体中文** | [English](DATABASE.en.md)
 
-V1.1.0 发布数据库的建表、迁移与初始化源码，不发布任何 SQLite/SQLCipher 数据文件，包括预先创建的空数据库文件。新部署使用自己的私有运行目录，由各模块首次使用时自动建表。这样，结构与源码版本一致，也不会带入开发实例的聊天或人物状态。
+V1.2.0 发布数据库的建表、迁移与初始化源码，不发布任何 SQLite/SQLCipher 数据文件，包括预先创建的空数据库文件。新部署使用自己的私有运行目录，由各模块首次使用时自动建表。这样，结构与源码版本一致，也不会带入开发实例的聊天或人物状态。
 
 ## 两类数据库
 
@@ -20,6 +20,8 @@ V1.1.0 发布数据库的建表、迁移与初始化源码，不发布任何 SQL
 | app/identities.sqlite3 | 真实平台身份及名称映射 | [identity.ts](../src/identity.ts) |
 | app/conversations/*.sqlite3 | 各会话原始消息、来源和线程已读进度 | [conversation.ts](../src/conversation.ts) |
 | 各记忆范围内的 memory-facts.sqlite3 | 原子事实、来源、有效时间、更正链和遗忘墓碑 | [memory-fact-store.ts](../src/memory-fact-store.ts)、[memory-context.ts](../src/memory-context.ts) |
+| 各范围的 memory-events.sqlite3 | 带版本的事件、来源和跨事件摘要 | [memory-events.ts](../src/memory-events.ts) |
+| 各范围的 consolidation-retries.sqlite3 | 整理失败条目的有限重试 | [consolidation-retry.ts](../src/consolidation-retry.ts) |
 | 各范围的 continuity.sqlite3 / consolidation.sqlite3 | 短期连续状态、整理与回填进度 | [continuity.ts](../src/continuity.ts)、[consolidation.ts](../src/consolidation.ts) |
 | 各范围的 semantic-*.sqlite3 | 文档、FTS5、编码配置、向量和查询缓存 | [semantic-memory.ts](../src/semantic-memory.ts) |
 | app/character-life/life.sqlite3 | 活动、生活事件、计划、梦境和决策记录 | [character-life.ts](../src/character-life.ts) |
@@ -43,11 +45,11 @@ V1.1.0 发布数据库的建表、迁移与初始化源码，不发布任何 SQL
 
 先备份自己的运行目录，再更新源码、依赖和构建产物。保留会话、身份、群范围、收件水位、未确认交付和遗忘墓碑。不要用空库覆盖现有数据，不删除数据库来处理版本问题，也不要把首次激活当作普通重启。
 
-本版仍使用既有记忆结构。跨天事件对齐、记忆强度衰减与跨事件摘要的新方案没有随 V1.1.0 实施，也不执行全历史模型重提取。
+升级以附表扩展旧事实，保留原始来源和遗忘标记。记忆强度随时间衰减，新证据可以强化。跨天改期与取消沿用同一事件，原事件变化时相关摘要失效。后续交流在空闲时整理成事件，升级无需重跑全部聊天。[记忆生命周期](MEMORY-LIFECYCLE.md)
 
 ## 发布范围
 
-Git 中保留建表源码、配置示例、迁移代码和使用合成数据的测试；不提交数据库、WAL/SHM、私有配置、令牌、聊天/日志导出、运行备份和私有素材。演示图片是此前单独选定的展示资料，不作为初始化数据。
+Git 中保留建表源码、配置示例、迁移代码和使用合成数据的测试；不提交数据库、WAL/SHM、私有配置、令牌、聊天/日志导出、运行备份和私有素材。首页的三张聊天截图仅用于展示，初始化不会读取这些图片。
 
 忽略规则不能阻止强制添加文件；发布前仍应检查实际提交清单。运行数据应位于源码目录之外。
 

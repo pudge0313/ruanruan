@@ -93,6 +93,27 @@ test('failed delivery retains active job and reattachment can deliver without re
   assert.deepEqual(f.messages, ['verified result']);
   assert.equal(readStatus(f.job.id).state, 'completed');
 });
+
+test('a stalled control job releases the queue even when its timeout notice cannot be sent', async () => {
+  const f = fixture();
+  f.account.entryRole = 'control';
+  f.session.activeJobId = undefined;
+  f.session.workJobId = f.job.id;
+  f.session.state = 'idle';
+  f.job.options = { profile: 'work', prompt: 'do work', cwd: root, mode: 'plan' };
+  atomicWrite(join(jobDir(f.job.id), 'job.json'), f.job);
+  writeStatus(f.job.id, { state: 'failed', phase: 'stalled', updatedAt: Date.now(),
+    result: { replyText: '', commands: [], fileChanges: [], stalled: true, error: '任务长时间没有进展' } });
+  const sender = { ...f.sender, sendText: async () => { throw new Error('offline'); } };
+  await watchJob(f.job.id, f.account, f.session, f.store, sender, { workingDirectory: root });
+  assert.equal(f.session.workJobId, undefined);
+  assert.equal(f.session.lastWorkJobId, f.job.id);
+  assert.equal(f.session.lastJobId, f.job.id);
+  assert.equal(f.session.state, 'idle');
+  assert.ok(!f.session.queuePaused);
+  assert.ok(f.session.workContext?.rotateBeforeNext);
+  assert.equal(readStatus(f.job.id).state, 'failed');
+});
 test('character delivery failure preserves the model thread and records an undelivered candidate',async()=>{
   const f=fixture();f.account.entryRole='character';
   f.job.options={profile:'companion',prompt:'打个招呼',cwd:root,mode:'plan'};

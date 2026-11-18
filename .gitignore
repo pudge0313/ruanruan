@@ -48,3 +48,5 @@ __pycache__/
 # Also ignore local build/dependency symlinks.
 /node_modules
 /dist
+
+.memory-build/

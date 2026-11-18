@@ -1,18 +1,24 @@
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, openSync, closeSync } from 'node:fs';
+import { mkdirSync, openSync, closeSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import * as sqliteVec from 'sqlite-vec';
-import { createEmbedder, embeddingConfig, embeddingProfile, LEGACY_EMBEDDING_PROFILE, type EmbeddingConfig } from './embeddings.js';
+import { createEmbedder, embeddingConfig, embeddingProfile, LEGACY_EMBEDDING_PROFILE, type EmbeddingConfig, embeddingErrorCode } from './embeddings.js';
 import { rankMemories, redactForgotten } from './memory-recall.js';
 import { memorySearchTerms as lexicalTerms, memoryFtsQuery } from './memory-tokenizer.js';
 import type { ForgottenFact } from './memory-facts.js';
+import { memoryStrength } from './memory-retention.js';
 import { isLongTermMemorySource, type ConversationMessage } from './conversation.js';
 
 export interface MemoryDocument { id: string; kind: string; text: string; at: number; sourceIds: string[];
-  expiresAt?: string; provenance: string; shared?: boolean; revision?: string }
+  expiresAt?: string; provenance: string; shared?: boolean; revision?: string; importance?: number; reinforcementCount?: number; lastReinforcedAt?: number; protected?: boolean }
 const fingerprint = (text: string) => createHash('sha256').update(text).digest('hex');
 const CONVERSATION_INDEX_VERSION = 3;
+// Query caches are bounded and process-local. Persist only during maintenance;
+// foreground retrieval never competes with an index writer for a SQLite lock.
+const queryVectors = new Map<string, { at: number; vector: Float32Array }>();
+const pendingUsage = new Map<string, { at: number; tokens?: number; provider: string; model: string; usage?: Record<string, unknown> }[]>();
+
 function expiration(doc: MemoryDocument): number | null {
   if (!doc.expiresAt) return null;
   const value = Date.parse(doc.expiresAt);
@@ -69,7 +75,8 @@ function chunkDocument(chunk: IndexedChatMessage[]): MemoryDocument {
       const identity = conversationId ? ` ${JSON.stringify({ speakerId, speakerName, personId, conversationId, mentions, replyTo })}` : '';
       return `${new Date(row.at).toISOString()} ${speaker}${identity}：${row.text}`;
     }).join('\n'),
-    sourceIds: chunk.map(row => row.id), provenance: 'actual_wechat_exchange', shared: true };
+    sourceIds: chunk.map(row => row.id), provenance: 'actual_wechat_exchange', shared: true,
+    importance: 0.25, lastReinforcedAt: [...chunk].reverse().find(row => row.direction === 'in')?.at ?? chunk.at(-1)!.at };
 }
 export function chatDocuments(messages: ConversationMessage[], forgotten: ForgottenFact[] = []): MemoryDocument[] {
   return chatChunks(messages, forgotten).map(chunkDocument);
@@ -169,9 +176,32 @@ export function createSemanticMemory(directory: string, scope: string) {
           db.exec('COMMIT');
         } catch (error) { db.exec('ROLLBACK'); throw error; }
       }
-      pruneExpired(db);
       return fn(db);
     } finally { db.close(); }
+  }
+  function read<T>(fn: (db: DatabaseSync) => T, absent: T): T {
+    if (!existsSync(path)) return absent;
+    const db = new DatabaseSync(path, { readOnly: true, allowExtension: true });
+    try {
+      sqliteVec.load(db);
+      db.exec('PRAGMA busy_timeout=100; PRAGMA query_only=ON');
+      // Migration belongs to the idle writer. An older index simply falls back
+      // to the authoritative local memories until it has been upgraded.
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='meta'").get()
+        || !db.prepare("SELECT 1 FROM meta WHERE key='lexical_schema_v1'").get()) return absent;
+      return fn(db);
+    } finally { db.close(); }
+  }
+  function maintenance() {
+    use(db => {
+      pruneExpired(db);
+      db.prepare('DELETE FROM query_cache WHERE at<?').run(Date.now() - 86400000);
+      for (const [key, cached] of queryVectors) if (key.startsWith(path + ':'))
+        db.prepare('INSERT OR REPLACE INTO query_cache VALUES(?,?,?)').run(key.slice(path.length + 1), cached.at, cached.vector);
+    });
+    const usage = pendingUsage.get(path) ?? [];
+    pendingUsage.delete(path);
+    for (const row of usage) recordUsage(row, 'query');
   }
   function insertDocuments(db: DatabaseSync, documents: Iterable<MemoryDocument>) {
     const insert = db.prepare(`INSERT OR IGNORE INTO documents(id,hash,value,text,kind,expires_at,is_chat,lexical_tokens)
@@ -248,6 +278,7 @@ export function createSemanticMemory(directory: string, scope: string) {
     });
   }
   async function index(config: EmbeddingConfig, signal?: AbortSignal, limit = 32) {
+    maintenance();
     const profile = embeddingProfile(config);
     const pending = use(db => {
       const table = ensureProfile(db, profile);
@@ -282,66 +313,106 @@ export function createSemanticMemory(directory: string, scope: string) {
   function lexicalCandidates(db: DatabaseSync, query: string) {
     const match = memoryFtsQuery(query);
     const rows = match ? db.prepare(`SELECT d.id,d.value FROM documents_fts JOIN documents d ON d.rowid=documents_fts.rowid
-      WHERE documents_fts MATCH ? ORDER BY bm25(documents_fts) LIMIT 128`)
-      .all(match) : [];
+      WHERE documents_fts MATCH ? AND (d.expires_at IS NULL OR d.expires_at>?) ORDER BY bm25(documents_fts) LIMIT 128`)
+      .all(match, Date.now()) : [];
     if (/怎么看我|对我的|了解我|我的习惯|我的性格|你觉得我/u.test(query))
       rows.push(...db.prepare("SELECT id,value FROM documents WHERE kind='observation' ORDER BY rowid DESC LIMIT 32").all());
     return [...new Map(rows.map(row => [String(row.id), JSON.parse(String(row.value)) as MemoryDocument])).values()];
   }
-  async function search(query: string, options: { config?: EmbeddingConfig; signal?: AbortSignal; force?: boolean } = {}) {
-    const started = Date.now();
-    const documents = use(db => lexicalCandidates(db, query));
-    const lexical = rankMemories(documents, query).slice(0, 16);
+  async function search(query: string, options: { config?: EmbeddingConfig; signal?: AbortSignal; force?: boolean;
+    validate?: (docs: MemoryDocument[]) => MemoryDocument[] } = {}) {
+    const started = performance.now();
+    const timing = { localMs: 0, embeddingMs: 0, vectorMs: 0, validationMs: 0 };
     const config = options.config ?? embeddingConfig();
     const profile = config ? embeddingProfile(config) : LEGACY_EMBEDDING_PROFILE;
-    let semantic: { id: string; distance: number }[] = [], status = 'lexical';
-    const count = use(db => Number(db.prepare(`SELECT COUNT(*) AS n FROM ${ensureProfile(db, profile)}`).get()!.n));
-    // Keep trivial acknowledgements off the network. References are embedded
-    // with a bounded recent-topic supplement by the caller, without another LLM.
-    if (config && count && (options.force || !/^(?:你好[呀啊]?|嗨|早[安啊]?|晚安|嗯[嗯啊]?|好[的呀啊]?|哈哈[哈]*|谢谢[你]?|行[吧啊]?)[。！!~～\s]*$/u.test(query.trim()))) {
+    const count = read(db => db.prepare('SELECT 1 FROM embedding_profiles WHERE id=?').get(profile.id)
+      ? Number(db.prepare(`SELECT COUNT(*) AS n FROM ${vectorTable(profile)}`).get()!.n) : 0, 0);
+    let status = 'lexical', fallbackReason: string | undefined, cacheHit = false;
+    let queryTokens: number | undefined;
+    // Start the bounded network request before local candidate selection. Only
+    // actual reply turns reach this entry point; monitored group rows do not.
+    const vectorRequest = (async (): Promise<Float32Array | undefined> => {
+      if (!config || !count || (!options.force && trivialMemoryQuery(query))) return;
+      const start = performance.now();
+      const key = fingerprint(`${profile.id}:${query.slice(0, 2000)}`), memoryKey = `${path}:${key}`;
+      const cached = queryVectors.get(memoryKey);
+      if (cached && cached.at > Date.now() - 86400000) { cacheHit = true; return cached.vector; }
+      const disk = read(db => db.prepare('SELECT vector FROM query_cache WHERE hash=? AND at>?').get(key, Date.now() - 86400000), undefined);
+      if (disk) {
+        const blob = disk.vector as Uint8Array;
+        cacheHit = true;
+        return new Float32Array(blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength));
+      }
       const client = createEmbedder(config);
       try {
-        const queryText = query.slice(0, 2000);
-        const key = fingerprint(`${profile.id}:${queryText}`);
-        const cached = use(db => db.prepare('SELECT vector FROM query_cache WHERE hash=? AND at>?').get(key, Date.now() - 86400000));
-        let vector: Float32Array;
-        if (cached) { const blob = cached.vector as Uint8Array; vector = new Float32Array(blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength)); }
-        else {
-          const result = await client.embed([queryText], config.queryTimeoutMs, options.signal, 'query');
-          recordUsage(result,'query');
-          vector = new Float32Array(result.vectors[0]);
-          use(db => { db.prepare('INSERT OR REPLACE INTO query_cache VALUES(?,?,?)').run(key, Date.now(), vector);
-            db.prepare('DELETE FROM query_cache WHERE at<?').run(Date.now() - 86400000); });
-        }
-        // The legacy cutoff is calibrated only for the original model. A new
-        // profile supplies its own cutoff, or returns the nearest candidates.
-        const maximum = config.maxDistance ?? (profile.id === LEGACY_EMBEDDING_PROFILE.id ? 0.72 : 2);
-        semantic = use(db => db.prepare(`SELECT d.id,v.distance FROM ${vectorTable(profile)} v JOIN documents d ON d.rowid=v.rowid
-          WHERE v.embedding MATCH ? AND k=16 ORDER BY v.distance`).all(vector)
-          .map(row => ({ id: String(row.id), distance: Number(row.distance) })).filter(row => row.distance <= maximum));
-        status = cached ? 'hybrid_cached' : 'hybrid';
-      } catch { status = options.signal?.aborted ? 'cancelled' : 'lexical_fallback'; }
-      finally { await client.close(); }
+        const result = await client.embed([query.slice(0, 2000)], config.queryTimeoutMs, options.signal, 'query');
+        queryTokens = result.tokens;
+        const usage = pendingUsage.get(path) ?? [];
+        usage.push({ tokens: result.tokens, provider: result.provider, model: result.model, usage: result.usage, at: Date.now() }); pendingUsage.set(path, usage.slice(-128));
+        const vector = new Float32Array(result.vectors[0]);
+        queryVectors.set(memoryKey, { at: Date.now(), vector });
+        while (queryVectors.size > 128) queryVectors.delete(queryVectors.keys().next().value!);
+        return vector;
+      } catch (error) {
+        fallbackReason = embeddingErrorCode(error);
+        status = options.signal?.aborted ? 'cancelled' : 'lexical_fallback';
+      } finally { timing.embeddingMs = performance.now() - start; await client.close(); }
+    })();
+    const localStart = performance.now();
+    const documents = read(db => lexicalCandidates(db, query), [] as MemoryDocument[]);
+    const lexical = rankMemories(documents, query).slice(0, 16);
+    timing.localMs = performance.now() - localStart;
+    let semantic: { id: string; distance: number }[] = [];
+    const vector = await vectorRequest;
+    if (vector && !options.signal?.aborted) {
+      const start = performance.now();
+      const maximum = config?.maxDistance ?? (profile.id === LEGACY_EMBEDDING_PROFILE.id ? 0.72 : 2);
+      semantic = read(db => db.prepare(`SELECT d.id,v.distance FROM ${vectorTable(profile)} v JOIN documents d ON d.rowid=v.rowid
+        WHERE v.embedding MATCH ? AND k=32 ORDER BY v.distance`).all(vector)
+        .map(row => ({ id: String(row.id), distance: Number(row.distance) })).filter(row => row.distance <= maximum), []);
+      timing.vectorMs = performance.now() - start;
+      status = cacheHit ? 'hybrid_cached' : 'hybrid';
     }
     const scores = new Map<string, number>();
     for (const group of [lexical, semantic]) group.forEach((doc, i) => scores.set(doc.id, (scores.get(doc.id) ?? 0) + 1 / (30 + i)));
-    const ids = [...scores].sort((a, b) => b[1] - a[1]).map(([id]) => id);
-    // Load only final candidate documents, after the API request: source
-    // corrections/deletions during the request must be reflected in the result.
-    const byId = use(db => new Map(ids.length ? db.prepare(`SELECT id,value FROM documents WHERE id IN (${ids.map(() => '?').join(',')})`)
-      .all(...ids).map(row => [String(row.id), JSON.parse(String(row.value)) as MemoryDocument]) : []));
-    const hits = ids.map(id => byId.get(id)).filter((doc): doc is MemoryDocument => !!doc && active(doc)).slice(0, 5);
-    return { hits, status, elapsedMs: Date.now() - started, indexed: count, profileId: profile.id, lexicalCandidates: documents.length };
+    const ids = [...scores.keys()];
+    const start = performance.now();
+    const candidates = read(db => ids.length ? db.prepare(`SELECT value FROM documents WHERE id IN (${ids.map(() => '?').join(',')})`)
+      .all(...ids).map(row => JSON.parse(String(row.value)) as MemoryDocument) : [], []);
+    // Authoritative revisions are rechecked AFTER embedding completes. A stale
+    // vector or summary cannot reintroduce a forgotten/corrected memory.
+    const validated = options.validate ? options.validate(candidates) : candidates;
+    const hits = validated.filter(doc => active(doc) && (options.force || memoryStrength(doc) >= 0.08))
+      .sort((a, b) => (scores.get(b.id) ?? 0) * (0.65 + memoryStrength(b) * 0.35)
+        - (scores.get(a.id) ?? 0) * (0.65 + memoryStrength(a) * 0.35)).slice(0, 5);
+    timing.validationMs = performance.now() - start;
+    return { hits, status, fallbackReason, cacheHit, queryTokens, timing,
+      elapsedMs: performance.now() - started, indexed: count, profileId: profile.id, lexicalCandidates: documents.length };
   }
   function stats(config?: EmbeddingConfig) {
     const configured = config ?? embeddingConfig();
     const profile = configured ? embeddingProfile(configured) : LEGACY_EMBEDDING_PROFILE;
-    return use(db => ({ documents: Number(db.prepare('SELECT COUNT(*) AS n FROM documents').get()!.n),
-      indexed: Number(db.prepare(`SELECT COUNT(*) AS n FROM ${ensureProfile(db, profile)}`).get()!.n), profileId: profile.id,
+    const empty = { documents: 0, indexed: 0, profileId: profile.id, profiles: [] as { id: string; indexed: number }[],
+      usage: [] as { kind: string; tokens: number; calls: number }[] };
+    const result = read(db => ({ documents: Number(db.prepare('SELECT COUNT(*) AS n FROM documents').get()!.n),
+      indexed: db.prepare('SELECT 1 FROM embedding_profiles WHERE id=?').get(profile.id)
+        ? Number(db.prepare(`SELECT COUNT(*) AS n FROM ${vectorTable(profile)}`).get()!.n) : 0, profileId: profile.id,
       profiles: db.prepare('SELECT id,table_name FROM embedding_profiles').all()
         .filter(row => vectorTables(db).includes(String(row.table_name))).map(row => ({ id: String(row.id),
           indexed: Number(db.prepare(`SELECT COUNT(*) AS n FROM ${String(row.table_name)}`).get()!.n) })),
-      usage: db.prepare('SELECT kind,SUM(tokens) AS tokens,COUNT(*) AS calls FROM usage GROUP BY kind').all() }));
+      usage: db.prepare('SELECT kind,SUM(tokens) AS tokens,COUNT(*) AS calls FROM usage GROUP BY kind').all()
+        .map(row => ({ kind: String(row.kind), tokens: Number(row.tokens ?? 0), calls: Number(row.calls) })) }), empty);
+    const pending = pendingUsage.get(path) ?? [];
+    if (pending.length) {
+      let row = result.usage.find(row => row.kind === 'query');
+      if (!row) { row = { kind: 'query', tokens: 0, calls: 0 }; result.usage.push(row); }
+      row.tokens += pending.reduce((sum, item) => sum + (item.tokens ?? 0), 0); row.calls += pending.length;
+    }
+    return result;
   }
-  return { path, sync, syncConversation, index, search, stats };
+  return { path, sync, syncConversation, index, search, stats, maintenance };
+}
+
+export function trivialMemoryQuery(query: string) {
+  return /^(?:你好[呀啊]?|嗨|早[安啊]?|晚安|嗯[嗯啊]?|好[的呀啊]?|哈哈[哈]*|谢谢[你]?|行[吧啊]?)[。！!~～\s]*$/u.test(query.trim());
 }

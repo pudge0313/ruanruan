@@ -31,7 +31,7 @@ export interface LifeExperience {
   activity: string; summary: string; feeling: string; moodDelta: number;
   participants: ('self' | 'roommate' | 'coworker' | 'customer')[];
   goalId?: string; step?: string; learning?: string; shareThought?: string;
-  followUp?: { id?: string; topic: string; next?: string; status: 'open' | 'closed' };
+  followUp?: { id?: string; topic: string; next?: string; nextAction?: string; progress?: string; status: 'open' | 'closed' };
 }
 export interface LifeProposal {
   action: string | null; reason: string; detail?: LifeExperience;
@@ -57,12 +57,15 @@ export function parseLifeProposal(raw: string, requireDetail: boolean, goalIds: 
   const f = d?.followUp;
   if (f && (!short(f.topic, 100) || !['open', 'closed'].includes(f.status)
     || (f.id !== undefined && !threadIds.includes(f.id)) || (f.status === 'closed' && !f.id)
+    || (f.nextAction !== undefined && !Object.hasOwn(LIFE_ACTIONS, f.nextAction))
+    || (f.progress !== undefined && !short(f.progress, 50))
     || (f.status === 'open' && !short(f.next, 160)))) throw Error('Invalid life follow-up');
   return { action: p.action, reason: p.reason, nextInMinutes, ...(d ? { detail: {
     activity: d.activity, summary: d.summary, feeling: d.feeling, moodDelta: d.moodDelta, participants: d.participants,
     ...(d.goalId ? { goalId: d.goalId } : {}), ...(d.step ? { step: d.step } : {}), ...(d.learning ? { learning: d.learning } : {}),
     ...(d.shareThought ? { shareThought: d.shareThought } : {}),
-    ...(f ? { followUp: { id: f.id, topic: f.topic, next: f.status === 'open' ? f.next : undefined, status: f.status } } : {}),
+    ...(f ? { followUp: { id: f.id, topic: f.topic, next: f.status === 'open' ? f.next : undefined,
+      nextAction:f.nextAction, progress:f.progress, status: f.status } } : {}),
   } } : {}), ...(p.purchase ? { purchase: { amount: p.purchase.amount, description: p.purchase.description } } : {}) };
 }
 

@@ -27,7 +27,7 @@ test('recent conversation writes do not replay unchanged legacy facts',()=>{
   const signature=readFileSync(join(memory.dir,'fact-import.json'),'utf8');
   const state=memory.load();state.recent.push({user:'今天好热',assistant:'是啊',at:t2});state.handoff='新摘要';memory.save(state);
   memory.recallFacts('热');
-  assert.equal(calls,1);
+  assert.equal(calls,0, 'migration already ran on the write path; retrieval and unchanged recent text do not replay facts');
   assert.equal(readFileSync(join(memory.dir,'fact-import.json'),'utf8'),signature);
 });
 

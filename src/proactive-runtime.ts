@@ -11,7 +11,7 @@ import { deploymentHeld } from './desktop/deployment-hold.js';
 import { createConversationStore, type ConversationMessage } from './conversation.js';
 import { conversationAccount } from './conversation-scope.js';
 import { createMemoryStore } from './memory.js';
-import { redactForgotten } from './memory-recall.js';
+import { rankMemories, redactForgotten } from './memory-recall.js';
 import { loadPersonaSnapshot } from './persona.js';
 import { conversationOptions, CHARACTER_CONFIG } from './companion-profile.js';
 import { reviewCharacterReply, hasCharacterApproval } from './character-review.js';
@@ -85,7 +85,7 @@ export function createProactiveRuntime(base:ChannelAccount,runtimes:()=>{account
       }
     }
   }
-  function candidates(now:number):ProactiveCandidate[] {
+  function candidates(now:number, thought?: ReturnType<ReturnType<typeof createMemoryStore>['life']['snapshot']>['shareThought']):ProactiveCandidate[] {
     const config=loadDesktopConfig(),list:ProactiveCandidate[]=[];
     for(const {account:old,session} of runtimes()) {
       const context=session.chatContext,peer=session.jobFromUserId??old.userId;
@@ -98,10 +98,14 @@ export function createProactiveRuntime(base:ChannelAccount,runtimes:()=>{account
       for(const row of incoming.slice().sort((a,b)=>a.at-b.at)){const pref=proactivePreference(row.text);if(pref!==undefined)state.preference(peer,pref,row.at);}
       const incomingDays=new Set(incoming.map(r=>proactiveDay(r.at))),outDays=new Set(outgoing.map(r=>proactiveDay(r.at)));
       const affinity=memory.socialInspect(peer),lastInput=incoming.reduce((a,b)=>a.at>b.at?a:b);
+      const thoughtMatches = thought && (!thought.originScope || thought.originScope === memory.dir)
+        && rankMemories([{id:thought.eventId,text:thought.text,kind:'character'}],
+          incoming.slice(-3).map(row=>row.text).join('\n'),now).length>0;
       list.push({accountId:account.accountId,peerId:peer,name:context.actorName??config.contacts.find(c=>c.peerId===peer)?.uiLabel??'对方',admin:peer===config.ownerPeerId,
         lastInputAt:lastInput.at,lastOutputAt:Math.max(...outgoing.map(r=>r.at)),reciprocalDays:[...incomingDays].filter(d=>outDays.has(d)).length,
         affection:affinity?.affection??0,pausedUntil:affinity?.pausedUntil??0,token:session.jobContextToken,
-        cue:'接续这个人的近况，或只是想聊一句',cueKey:`private:${peer}:${lastInput.id}`});
+        cue:thoughtMatches ? thought!.text : '接续这个人的近况，或只是想聊一句',
+        cueKey:thoughtMatches ? `life:${thought!.eventId}` : `private:${peer}:${lastInput.id}`});
     }
     return list;
   }
@@ -112,14 +116,17 @@ export function createProactiveRuntime(base:ChannelAccount,runtimes:()=>{account
     const recent=createConversationStore(a.accountId,a.peerId).recent(16,'companion').filter(r=>r.seq>(runtime.session.conversationAfter??0))
       .map(r=>({id:r.id,at:r.at,direction:r.direction,text:redactForgotten(r.text,forgotten,r.at).slice(0,500)}));
     const query=recent.filter(r=>r.direction==='in').slice(-3).map(r=>r.text).join('\n');
-    const world=memory.life.snapshot(),persona=loadPersonaSnapshot(true);
+    const world=memory.life.chatSnapshot(memory.dir,query),persona=loadPersonaSnapshot(true);
     if(!persona)throw Error('Active persona unavailable');
     const facts={now:new Date().toISOString(),timezone:'Asia/Shanghai' as const,state:{life:world,relationship:memory.relationshipContext(a.peerId)},
       notes:memory.recall(query),facts:memory.recallFacts(query,[],5),recent};
     const options:CodexRunOptions={...conversationOptions({kind:'default',reason:'proactive',options:{}},'companion'),
       cwd:runtime.session.workingDirectory,mode:'plan',profile:'companion',ephemeral:true,threadConfig:CHARACTER_CONFIG,
       personaContext:persona,characterFacts:persona.characterFacts,reviewInstructions:persona.reviewInstructions,
-      developerInstructions:persona.instructions+'\n本轮为内部主动联系，只生成台词，不更新关系、状态或跨会话计划。',prompt:JSON.stringify({trigger:'proactive',recipient:a.name,opportunity:a.cue,facts}),turnFacts:facts,
+      developerInstructions:persona.instructions+'\n本轮为内部主动联系，只生成台词，不更新关系、状态或跨会话计划。',
+      prompt:JSON.stringify({trigger:'proactive',recipient:a.name,opportunity:a.cueKey.startsWith('life:')
+        ? (a.cueKey === `life:${world.shareThought?.eventId}` ? world.shareThought!.text : '从这个人的近况接一句')
+        : a.cue,facts}),turnFacts:facts,
       conversation:{accountId:a.accountId,peerId:a.peerId,person:account.person,messageIds:[],after:runtime.session.conversationAfter},
       timeoutMs:40000,signal:controller!.signal};
     state.update(a.id,{model:options.model,persona:persona.fingerprint});
@@ -149,8 +156,7 @@ export function createProactiveRuntime(base:ChannelAccount,runtimes:()=>{account
       try{execFileSync('flock',['-n',process.env.WCB_BACKGROUND_LOCK??join(homedir(),'.wechat-codex-background.lock'),'true'],{timeout:1000,stdio:'ignore'});}catch{return;}
       const world=createMemoryStore(base.accountId).life.snapshot();
       if(proactiveLifePause(world,Date.now()))return;
-      const choices=candidates(Date.now());
-      if(world.shareThought)for(const c of choices){c.cue=world.shareThought.text;c.cueKey=`life:${world.shareThought.eventId}`;}
+      const choices=candidates(Date.now(),world.shareThought);
       attempt=state.reserve(choices,Date.now(),world.metrics.mood.value,world.metrics.energy);if(!attempt)return;
       controller=new AbortController();const deadline=setTimeout(()=>controller?.abort(),110000);deadline.unref();
       try{await generate(attempt);}finally{clearTimeout(deadline);}

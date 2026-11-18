@@ -121,9 +121,9 @@ class RepairTests(unittest.TestCase):
     def test_mention_incident_preserves_observed_candidates_roster_and_both_screenshots(self):
         before=self.root/'before-source.png';before.write_bytes(b'before fixture')
         after=self.root/'after-source.png';after.write_bytes(b'after fixture')
-        observations={'ocrItems':[{'text':'玲~','score':.77,'box':[[1,2]]}],
-            'members':[{'username':'ling','name':'🌸玲~','mentionNames':['玲玲']}],
-            'renderNames':['🌸玲~'],'geometry':{'X':72},'regions':[{'id':'mention_candidates','x':132}],
+        observations={'ocrItems':[{'text':'丁~','score':.77,'box':[[1,2]]}],
+            'members':[{'username':'ling','name':'🌸丁~','mentionNames':['丁丁']}],
+            'renderNames':['🌸丁~'],'geometry':{'X':72},'regions':[{'id':'mention_candidates','x':132}],
             'beforeScreenshot':str(before),'apiKey':'must-not-copy'}
         identifier=queue.enqueue_repair('mention','missing candidate',self.settings,screenshot=after,observations=observations)
         evidence=queue.read_incident(identifier)['evidence']

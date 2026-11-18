@@ -75,14 +75,14 @@ export function createEmbedder(config: EmbeddingConfig, request: typeof fetch = 
             input: input.map(text => `${prefix}${text}`), encoding_format: 'float' }),
           ...(dispatcher ? { dispatcher } : {}),
         });
-      } catch { throw new Error('Embedding network request failed or timed out'); }
+      } catch { throw new EmbeddingError(signal?.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'network'); }
       // Never include response bodies, request headers or provider credentials in errors.
-      if (!response.ok) throw new Error(`Embedding HTTP ${response.status}`);
+      if (!response.ok) throw new EmbeddingError(`http_${response.status}`);
       const body = await response.json() as { data?: { index: number; embedding: number[] }[]; usage?: Record<string,unknown>&{ total_tokens?: number } };
       const rows = body.data?.slice().sort((a, b) => a.index - b.index);
       if (rows?.length !== input.length || rows.some((row, i) => row.index !== i || !Array.isArray(row.embedding)
         || row.embedding.length !== profile.dimensions || !row.embedding.every(Number.isFinite)
-        || !row.embedding.some(value => value !== 0))) throw new Error('Invalid embedding response');
+        || !row.embedding.some(value => value !== 0))) throw new EmbeddingError('invalid_response');
       const vectors = rows.map(row => {
         if (profile.normalization !== 'l2') return row.embedding;
         const length = Math.hypot(...row.embedding);
@@ -93,4 +93,11 @@ export function createEmbedder(config: EmbeddingConfig, request: typeof fetch = 
     },
     async close() { await dispatcher?.destroy(); },
   };
+}
+
+class EmbeddingError extends Error {
+  constructor(readonly code: string) { super(`Embedding ${code}`); }
+}
+export function embeddingErrorCode(error: unknown): string {
+  return error instanceof EmbeddingError ? error.code : 'invalid_response';
 }

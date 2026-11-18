@@ -110,6 +110,9 @@ class DesktopSecurityError(RuntimeError):
 class UncertainDelivery(RuntimeError):
     pass
 
+class ReceiptUnmatched(UncertainDelivery):
+    """The database responded successfully but found no exact receipt."""
+
 def save_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temp=path.with_suffix('.tmp');temp.write_text(json.dumps(value,ensure_ascii=False,indent=2)+'\n')
@@ -147,6 +150,7 @@ class PrivateReader:
     def __init__(self, settings, purpose='database', container_name=None):
         account=settings['accountDirectory']
         args=['docker','run','--rm','-i','--name','ruanruan-wechat-vision' if purpose=='vision' else 'ruanruan-wechat-reader',
+              '--log-driver','json-file','--log-opt','max-size=50m','--log-opt','max-file=3',
               '--network','none','--pid','container:'+CONTAINER,
               '--cap-drop','ALL','--cap-add','SYS_PTRACE','--cap-add','DAC_READ_SEARCH','--cap-add','DAC_OVERRIDE',
               '--security-opt','no-new-privileges=true','--read-only',
@@ -161,6 +165,7 @@ class PrivateReader:
         if purpose=='vision':
             # OCR has no database mount, PID access or key-scanning capability.
             args=['docker','run','--rm','-i','--name','ruanruan-wechat-vision','--network','none',
+                  '--log-driver','json-file','--log-opt','max-size=10m','--log-opt','max-file=2',
                   '--user',str(os.getuid())+':'+str(os.getgid()),
                   '--cap-drop','ALL','--security-opt','no-new-privileges=true','--read-only',
                   '--tmpfs','/tmp:rw,nosuid,size=64m','--memory','640m','--memory-swap','1g',
@@ -723,7 +728,7 @@ def confirm_delivery(reader,settings,delivery,seconds):
             record_done(delivery)
             timings['receiptMs']=(time.monotonic()-started)*1000
             return {key:round(value,3) for key,value in timings.items()}
-        if time.monotonic()>=deadline:raise UncertainDelivery('No matching outgoing confirmation after screenshot review; retained without resending')
+        if time.monotonic()>=deadline:raise ReceiptUnmatched('No matching outgoing confirmation; retained without resending')
         started=time.monotonic()
         time.sleep(.2)
         timings['verifyWaitMs']+=(time.monotonic()-started)*1000
@@ -767,14 +772,15 @@ def _deliver(reader, settings, delivery, health=None):
                     if mention:select_mention(reader,current,mention,lease,names,
                         prepared.get('mentionMembers',settings.get('members')),draft=owned,verify=False,timings=timings)
                     timings['mentionMs']=round((time.perf_counter()-phase)*1000)
-                    if not mention:control('click',{'capture':False,'x':x+340,'y':y+h-115,'leaseId':lease})
                     prefixes=native_prefixes(names) if mention else ['']
                     expected=[prefix+delivery['text'] for prefix in prefixes]
                     # Keep both pre-paste and post-paste text for a failed paste;
                     # cleanup compares the actual editor before deleting it.
                     owned.expect([*prefixes,*expected])
                     phase=time.perf_counter()
-                    copied=control('append_composer',{'leaseId':lease,'text':delivery['text']})['text']
+                    composer={'leaseId':lease,'text':delivery['text']}
+                    if not mention:composer['focus']=[x+340,y+h-115]
+                    copied=control('append_composer',composer)['text']
                     if mention:copied=copied.removeprefix('\u2005')
                     if copied not in expected:raise RuntimeError('Pasted draft differs from the reviewed reply')
                     expected_draft=copied;owned.expect([copied])
@@ -817,6 +823,7 @@ def _deliver(reader, settings, delivery, health=None):
                 raise
             clicked=time.monotonic()
             remaining=max(0,delivery['leaseUntil']/1000-time.time()-3) if delivery.get('leaseUntil') else 12
+            if delivery['kind']=='image':remaining=min(remaining,5)
             confirmation=confirm_delivery(reader,settings,delivery,remaining) or {}
             print(json.dumps({'event':'sent','kind':delivery['kind'],'serverAcknowledged':True,
                 'composeMs':round((composed-started)*1000),'confirmMs':round((time.monotonic()-clicked)*1000),
@@ -824,6 +831,7 @@ def _deliver(reader, settings, delivery, health=None):
             return True
         except Exception as exc:
             fatal=isinstance(exc,DesktopSecurityError)
+            inspect_image_receipt=(delivery['kind']=='image' and clicked is not None and isinstance(exc,ReceiptUnmatched))
             if not fatal:
                 # Reserve the single bounded recovery before taking a slow
                 # screenshot/OCR, rather than trying to renew an expired lease.
@@ -854,7 +862,7 @@ def _deliver(reader, settings, delivery, health=None):
                 try:
                     if attempted:
                         # Only re-read acknowledgements. Never repeat the send click.
-                        confirmation=confirm_delivery(reader,settings,delivery,15) or {}
+                        confirmation=confirm_delivery(reader,settings,delivery,3 if inspect_image_receipt else 15) or {}
                         print(json.dumps({'event':'sent','kind':delivery['kind'],'serverAcknowledged':True,'recovered':True,**timings,**confirmation}),flush=True)
                         return True
                     if attempt==0:
@@ -871,12 +879,21 @@ def _deliver(reader, settings, delivery, health=None):
                 except Exception as cleanup_error:
                     print(json.dumps({'event':'owned-draft-retained','delivery':delivery['id'],
                         'error':str(cleanup_error)[:200]}),flush=True)
+            receipt={'id':delivery['id'],'leaseId':lease,
+                'status':'uncertain' if attempted else 'rejected','uiLabel':settings['uiLabel'],
+                'error':str(exc)[:240]+'; reviewed reply retained for recovery'}
+            if inspect_image_receipt and inspected and inspected['ownerVisible'] and isinstance(exc,ReceiptUnmatched):
+                try:editor_cleared=compose_is_empty(reader,inspected['geometry'])
+                except Exception:editor_cleared=False
+                if editor_cleared:receipt['receiptIssue']='image-unmatched'
             try:
-                bridge_call('receipt',{'id':delivery['id'],'leaseId':lease,
-                    'status':'uncertain' if attempted else 'rejected','uiLabel':settings['uiLabel'],
-                    'error':str(exc)[:300]+'; reviewed reply retained for recovery'})
+                result=bridge_call('receipt',receipt)
             finally:
                 if fatal:raise exc
+            if receipt.get('receiptIssue') and result.get('imageReceiptDeferredAt') is not None:
+                print(json.dumps({'event':'image-receipt-deferred','delivery':delivery['id'],
+                    'totalMs':round((time.monotonic()-started)*1000)}),flush=True)
+                return False
             if attempted:
                 issue=UncertainDelivery(str(exc));issue.delivery_id=delivery['id'];raise issue
             record_done(delivery)

@@ -125,6 +125,8 @@ test('additive legacy migration retains old raw documents and vectors without re
     db.prepare('INSERT INTO documents VALUES(1,?,?,?)').run(doc.id, 'original-hash', JSON.stringify(doc));
     db.prepare('INSERT INTO vectors(rowid,embedding) VALUES(?,?)').run(1n, new Float32Array([1, ...Array(1535).fill(0)]));
   } finally { db.close(); }
+  assert.equal(index.stats(legacy).indexed, 0, 'read-only calls wait for the idle migration');
+  index.maintenance();
   assert.equal(index.stats(legacy).indexed, 1);
   assert.equal((await index.search('咖啡', { config: legacy })).hits[0].id, doc.id);
   assert.equal(calls.length, 1, 'migration calls no embedding API; only this query does');

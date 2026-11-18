@@ -42,7 +42,7 @@ import { catalogFile } from './media-catalog.js';
 import { createMemeClient, memeFile } from './memecub.js';
 import { createConversationStore } from './conversation.js';
 import { COMPANION_BASE, CHARACTER_CONFIG, conversationOptions } from './companion-profile.js';
-import { pendingConsolidation, consolidationOptions, commitConsolidation, ensureConsolidationBackfill, CONSOLIDATION_IDLE_MS, CONSOLIDATION_INTERVAL_MS } from './consolidation.js';
+import { pendingConsolidation, consolidationOptions, commitConsolidation, failConsolidation, ensureConsolidationBackfill, CONSOLIDATION_IDLE_MS, CONSOLIDATION_INTERVAL_MS } from './consolidation.js';
 import { createLifeStore, LIFE_PROFILE } from './character-life.js';
 import { deliverChatMessages } from './utils/chat-reply.js';
 import { embeddingConfig } from './embeddings.js';
@@ -746,12 +746,12 @@ function scheduleIndex(account: ChannelAccount, session: Session) {
   indexTimers.set(account.accountId, setTimeout(async () => {
     try {
       const config = embeddingConfig(), peer = session.jobFromUserId ?? account.userId;
-      if ((desktopDeployHeld() || proactiveBusy()) || !config || !peer || loadPersonaSnapshot(true)?.version !== 'ruanruan-core-v6'
+      if ((desktopDeployHeld() || proactiveBusy()) || !peer || loadPersonaSnapshot(true)?.version !== 'ruanruan-core-v6'
         || session.activeJobId || session.workJobId || session.state === 'processing'
         || queuedMessages.get(account.accountId)?.length) return;
       const controller = new AbortController(); indexRequests.set(account.accountId, controller);
       const index = createMemoryStore(account.accountId,undefined,account.person).semantic(peer, session.conversationAfter);
-      const result = await index.index(config, controller.signal);
+      const result = config ? await index.index(config, controller.signal) : { indexed: 0, ...index.refresh() };
       if (result.indexed) logger.info('Memory embeddings indexed', result);
     } catch { logger.warn('Background memory indexing postponed'); }
     finally { indexRequests.delete(account.accountId); scheduleIndex(account, session); }
@@ -774,7 +774,7 @@ function scheduleMemory(account: ChannelAccount, session: Session, store: Return
     ensureConsolidationBackfill(account.accountId,peer,{person:account.person,after:session.conversationAfter});
     const batch = pendingConsolidation(account.accountId, peer, session.conversationAfter,Date.now(),{person:account.person});
     if (!batch) return;
-    if (!batch.messages.length) { scheduleMemory(account, session, store, config); return; }
+    if (!batch.messages.length && !batch.summary) { scheduleMemory(account, session, store, config); return; }
     const options = consolidationOptions(batch, account.accountId, { cwd: join(DATA_DIR, 'chat-workspace'),
       ...LIFE_PROFILE });
     const job = createJob({ accountId: account.accountId, kind: 'consolidate', consolidation: batch,
@@ -807,6 +807,10 @@ async function watchMemory(id: string, account: ChannelAccount, session: Session
           const outcome = commitConsolidation(account.accountId, job.consolidation, status.result!);
           committed = true;
           logger.info('Delivered conversation consolidated', { id, through: job.consolidation.through, ...outcome });
+        } else if (job.consolidation && status.state === 'failed' && !stopRequested(id)
+          && (session.lastInputAt ?? 0) <= job.createdAt && job.session.conversationAfter === session.conversationAfter) {
+          const outcome = failConsolidation(account.accountId, job.consolidation, status.result?.error ?? 'background_failed');
+          logger.warn('Background extraction failed within retry budget', { id, ...outcome });
         }
         return;
       }
@@ -814,6 +818,8 @@ async function watchMemory(id: string, account: ChannelAccount, session: Session
     }
   } catch (error) {
     if (lifeBatch) createLifeStore().settle(lifeBatch, { replyText: '', commands: [], fileChanges: [], error: String(error) }, false);
+    const failed = readJob(id);
+    if (failed.consolidation && !stopRequested(id)) failConsolidation(account.accountId, failed.consolidation, String(error));
     logger.warn('Background memory not committed', { id, error: String(error) });
   }
   finally {
@@ -831,6 +837,7 @@ export async function watchJob(
   watching.add(id);
   let typing = initialTyping;
   let deliveryProgress:(()=>string[])|undefined;
+  let releaseStalledJob = false;
   try {
     const job = readJob(id);
     if(job.options?.conversation?.person)account={...account,person:job.options.conversation.person};
@@ -848,6 +855,9 @@ export async function watchJob(
       }
       if (isTerminal(s)) {
         if (job.kind === 'compact') {
+          if (s.state === 'completed' && !s.result?.error) {
+            session.contextEpoch = (session.contextEpoch ?? 0) + 1; session.memoryWindow = undefined; session.characterContext = undefined;
+          }
           if (s.result?.contextTokens !== undefined) session.contextTokens = s.result.contextTokens;
           session.activeJobId = undefined; session.state = 'idle';
           store.save(account.accountId, session);
@@ -865,7 +875,8 @@ export async function watchJob(
         if (s.state !== 'completed') {
           // A failed conversational reply is not a suspended server operation.
           // New messages may continue; the failed request is never replayed.
-          if (!modeChanged) session.queuePaused ||= job.options?.profile !== 'companion' || s.state === 'stopped';
+          releaseStalledJob = account.entryRole === 'control' && s.result?.stalled === true && !stopRequested(id);
+          if (!modeChanged && !releaseStalledJob) session.queuePaused ||= job.options?.profile !== 'companion' || s.state === 'stopped';
           if (job.options?.profile === 'work') (session.workContext ??= {}).rotateBeforeNext = true;
           else if (!s.result?.generationSkipped) session.rotateBeforeNext = true;
           if (session.routingTask) session.routingTask = { ...session.routingTask, state: s.state === 'stopped' ? 'cancelled' : 'failed', updatedAt: Date.now() };
@@ -1016,12 +1027,12 @@ export async function watchJob(
     }
   } catch (error) {
     logger.error('Task attachment/delivery failed; retained for resume', { id, error: String(error) });
-    if (account.entryRole === 'character' && session.activeJobId === id) {
-      // Chat-only entries have no /resume command. Keep delivery receipts for
-      // inspection without holding all later messages behind the failed turn.
+    if ((account.entryRole === 'character' && session.activeJobId === id)
+        || (releaseStalledJob && (session.activeJobId === id || session.workJobId === id))) {
+      // Keep delivery records available for inspection while releasing the queue.
       session.lastJobId = id;
-      session.activeJobId = undefined;
-      session.state = 'idle';
+      if (session.workJobId === id) { session.lastWorkJobId = id; session.workJobId = undefined; }
+      if (session.activeJobId === id) { session.activeJobId = undefined; session.state = 'idle'; }
       if(deliveryProgress)retainDeliveryContext(session,deliveryProgress());
       else session.rotateBeforeNext = true;
       store.save(account.accountId, session);

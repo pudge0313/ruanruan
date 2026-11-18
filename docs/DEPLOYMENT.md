@@ -6,11 +6,11 @@
 
 安装顺序是：**本机检查 → 编译与离线验证 → 禁用状态的配置 → 登录桌面 → 真人扫码及身份核对 → prepare → 启用自动收发**。模板中的主机路径、网卡、地址和资源限制需要适配；私有素材与凭据不在仓库，不是零配置安装包。
 
-## V1.1.0：空库安装与已有实例升级
+## V1.2.0：空库安装与已有实例升级
 
 本仓库只发布建表、迁移和初始化代码，不上传 SQLite/SQLCipher 文件、WAL/SHM、聊天、账号绑定、关系值或向量数据。新安装在自己的私有目录首次使用各模块时自动建库；角色初始生活值来自代码设定，不来自开发实例。详见 [数据库结构与初始化](DATABASE.md)。
 
-已有实例升级前备份私有运行目录；更新代码不清空库、不重建收件游标、不再次运行首次 activate。安装与升级仍需按下面的路径、网络和模型配置逐项核对。软件版本 1.1.0 不改变人格 V2 的核心段落。
+已有实例升级前备份私有运行目录；更新代码不清空库、不重建收件游标、不再次运行首次 activate。安装与升级仍需按下面的路径、网络和模型配置逐项核对。软件版本 1.2.0 不改变人格 V2 的核心段落。
 
 ## 1. 依赖与主机检查
 
@@ -108,7 +108,7 @@ chmod 600 "$RR_DATA/bridge.json" "$RR_DATA/app/providers/character-models.json"
   "providers": {
     "openai": {
       "baseUrl": "https://api.openai.com/v1",
-      "model": "gpt-6-sol",
+      "model": "gpt-6-luna",
       "reasoningEffort": "low",
       "useRoleModels": true
     }
@@ -134,6 +134,8 @@ node scripts/llm-backend.mjs --desktop status
 - `desktop/direct-network.sh` 的物理出口、路由表/优先级、远程管理回程规则和 iptables backend，避免现有网段冲突。
 - `desktop/*.service`、`systemd/*.service` 的项目、数据、Node 路径；`activate.mjs` 的新会话工作目录与 Windows 启动脚本的 SSH 目标。
 - Python user units 的 `WCB_DESKTOP_DATA`；初装建议使用默认每用户目录 `$HOME/.wechat-codex-desktop`，并检查所有组件一致。
+
+在 `/etc/ruanruan/desktop-network.env` 写入一行 `WCB_WECHAT_SUBNET=所选IPv4网段`，把等号右侧换为一个与本机、VPN、Docker 路由都不冲突的私有 CIDR。已有桌面升级时沿用该网络当前的子网。直连和 GUI 两个系统服务读取同一文件。手动检查 `docker compose config` 时通过 `--env-file` 指定这个文件，桌面容器地址由 Docker 分配。
 
 微信客户端经物理网卡直连，模型代理独立。只修改本项目网络，不重启整机网络或其他容器。**按 direct → gui 服务顺序启动，不直接运行 Compose 绕过直连规则。**
 
@@ -254,7 +256,7 @@ journalctl --user -u wechat-desktop-database.service -n 40 --no-pager
 | --- | --- |
 | 私有素材 | 素材不在仓库。将 `WCB_MEDIA_ROOT` 指向服务器真实目录，包含 `素材索引.json` 和索引中的图片/视频/表情文件；不用 Windows 映射盘。变量需覆盖 bridge 和 systemd worker，仅在 SSH shell 导出不够。缺少素材时本地检索为空，文字聊天仍可用。`scripts/refresh-local-media.mjs --root` 只更新已有本地素材索引。 |
 | 语音 | reader 镜像带 ffmpeg/pilk；ASR 另需 `app/providers/asr.json` 及所选供应方配置。无服务/解码失败保持未知；转写可能有错，真实语音由真人验收。 |
-| 人物心跳 | 模板 `systemd/ruanruan-heartbeat.service` 使用人物 app、desktop runtime 与同一生活账本。API 模式需 `providers/heartbeat.json`，连接/凭据从 `providers/openai-embeddings.json` 读取；本地约 7 分钟检查，模型尝试至少间隔 45 分钟、每日最多 24 次。 |
+| 人物心跳 | 模板 `systemd/ruanruan-heartbeat.service` 使用人物 app、desktop runtime 与同一生活账本。API 模式需 `providers/heartbeat.json`，连接/凭据从 `providers/openai-embeddings.json` 读取；清醒时本地约 15 分钟检查，睡眠时约两小时一次，模型尝试至少间隔 45 分钟、每日最多 24 次。 |
 | 所在地天气 | 与人物心跳共用进程，每 15 分钟更新一次，无额外模型调用；聊天只读缓存。默认杭州（30.2741, 120.1551）城市参考点。迁居时在 `<APP_DIRECTORY>/character-life/weather.json` 设置 `{"location":{"city":"城市名","latitude":纬度,"longitude":经度}}`，下一次后台检查使用新地点，旧城市缓存立即失效。通过 HTTPS 访问 `api.open-meteo.com`，请求最长 6 秒，失败不阻断聊天；无需天气 API Key。`weather-cache.json` 是可重建缓存，不入发布树。 |
 | 生图与向量检索 | 各自需要供应方和凭据，素材引用须真实存在；没有配置时明确哪些能力不可用。后台模型调用另计用量。 |
 | 视觉恢复 / 自动修复 | `database.json` 的 `modelRecovery.enabled`、`autoRepair.enabled` 及修复服务控制；先验证基本收发，再按需要启用并设置资源预算。 |
@@ -276,16 +278,19 @@ python3 scripts/backup-character-state.py restore-drill '<SNAPSHOT_DIRECTORY>' -
 ## 可复制的 AI 部署提示词
 
 ```text
-请在当前 Linux 主机部署这个阮阮仓库，实际完成已授权、可自动化的部分。
-先读 AGENTS.md、desktop/AGENTS.md、docs/DEPLOYMENT.md、desktop/README.md、package.json、Compose 和安装/服务脚本。核对本机用户、路径、Node/Codex/Python/Docker/systemd、资源、网卡和路由；模板中的旧主机值不能照搬，只操作本项目。
-目标是官方个人微信客户端“只读读库收、审核后 GUI 发”的人物通道。先安装依赖、编译、运行离线测试，创建禁用配置及 GENERATE.md/REVIEW.md 链接，按 character-models.example.json 配置生成/审稿/修稿。凭据只存本机 0600 文件，不写输出或 Git。缺少素材、ASR、通知或其他可选服务时如实说明。
-适配微信直连规则并保留其他容器、网络与模型代理。先安装人工接管 socket/hook，再只启动登录桌面，提供 localhost SSH 隧道或可信 HTTPS 入口。
-真人扫码、手机确认和人物/管理员身份及唯一备注核对是人工步骤。复用已有可信本机资料，集中列出缺失信息，继续独立工作。登录后运行 reader 安装器，保持收发禁用执行 --prepare，保存绑定/水位后再 activate database transport。联系人路由会启用多用户处理，管理员绑定不是白名单；如果我要求仅管理员，先增加明确过滤并离线验证，不能用 multiUser=false 假装隔离。
-不要调用真实模型采样、发合成测试消息、点击核验/申诉或盲目重发不确定交付；正式聊天由我验收。在授权范围内连续完成，不增加逐命令审批。
-交付变更文件、本机配置与数据位置、离线结果、状态/启停/日志命令、网页入口、接管退出方法、可选能力状态及剩余人工步骤。分别报告离线验证、服务运行和真实送达；不要声称零配置或全部验收。
+请在当前 Linux 主机部署 https://github.com/Yaro-lu/ruanruan 的 V1.2.0。先读取 README.md、AGENTS.md、desktop/AGENTS.md 和 docs/DEPLOYMENT.md，并确认代码版本和当前部署用户。
+1. 检查是否已有实例、运行时、磁盘/内存、端口和 Docker 网络。新装从空数据目录初始化，升级先备份，仅变更本项目。
+2. 列出需要我准备的微信登录、管理员绑定、模型端点和可选服务。请告诉我凭据文件位置与权限，由我在本机填写。按角色示例配置 M0–M3，并报告实际选中的供应方、模型、推理档位和调用方式。
+3. 在本机完成依赖安装、桌面构建和临时目录离线验证；写入私有配置、人格 V2 链接和项目子网，安装 systemd 及人工接管，先启动登录桌面。提供我可以打开的本机入口。
+4. 等我完成扫码和手机确认并核对身份后，在自动收发关闭时执行 --prepare，核对绑定与水位，再按手册启用。用我发起的普通聊天验收收件、回复和服务器回执；可选服务按我的选择逐项启用。
+5. 给我实际的网页入口、数据/备份位置、启停和看日志的命令，分别说明离线检查、服务状态、真实交付结果及仍需我完成的步骤。
 ```
 
 
 ### 本版可选功能
 
-[直播接口](LIVE-API.md) 使用独立运行目录；[主动联系](PROACTIVE.md) 示例默认关闭。模型名称和推理档位以接入端点实际支持为准，M0 和后台整理/生活模型分别配置。新记忆架构尚未实施，不能把发布升级当作记忆库重建。
+[直播接口](LIVE-API.md) 使用独立运行目录；[主动联系](PROACTIVE.md) 示例默认关闭。模型名称和推理档位以接入端点实际支持为准，M0 和后台整理/生活模型分别配置。本版以附表升级记忆结构，后续事件在后台逐步形成。
+
+## 可选的容器清理
+
+在仓库根目录运行 `python3 desktop/cleanup_containers.py` 可预览符合条件的容器。在 `systemd/ruanruan-container-cleanup.service` 填好仓库路径，把该单元和同名 timer 安装到用户 systemd 目录，执行 daemon-reload 并启用 timer。它在上海时间 04:45 检查项目、服务和管理标签，清理本项目已退出至少 24 小时的读库或 OCR 容器。

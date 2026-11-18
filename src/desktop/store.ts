@@ -22,6 +22,7 @@ export interface DesktopDelivery {
   status: DeliveryStatus; leaseId?: string; leaseUntil?: number;
   evidence?: { screenshotPath?: string; observedAt: number; database?: DatabaseMessageProof }; error?: string;
   cancelCause?: 'superseded';
+  imageReceiptDeferredAt?: number;
   queuedAt?: number;
 }
 export interface VisibleIncoming {
@@ -36,6 +37,7 @@ export interface VisibleReceipt {
   id: string; leaseId: string; status: 'sent' | 'rejected' | 'uncertain';
   uiLabel: string; screenshotPath?: string; observedText?: string;
   attachmentVisible?: boolean; error?: string;
+  receiptIssue?: 'image-unmatched';
   database?: DatabaseMessageProof;
 }
 export interface VisibleBubble {
@@ -453,10 +455,13 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
           evidence = { observedAt: now() };
         }
       }
-      db.prepare('UPDATE outgoing SET status=?,evidence=?,error=? WHERE id=?')
-        .run(input.status, evidence ? JSON.stringify(evidence) : null, input.error?.slice(0,300) ?? null, input.id);
+      const deferredImage = !!config.database && delivery.kind === 'image' && input.status === 'uncertain'
+        && input.receiptIssue === 'image-unmatched';
+      db.prepare('UPDATE outgoing SET status=?,evidence=?,error=?,payload=? WHERE id=?')
+        .run(input.status, evidence ? JSON.stringify(evidence) : null, input.error?.slice(0,300) ?? null,
+          deferredImage ? JSON.stringify({ ...JSON.parse(String(row.payload)), imageReceiptDeferredAt: now() }) : row.payload, input.id);
       db.prepare('DELETE FROM ui_lease WHERE delivery=?').run(input.id);
-      if (input.status === 'uncertain') writeSendHold(db, input.error!, input.id);
+      if (input.status === 'uncertain' && !deferredImage) writeSendHold(db, input.error!, input.id);
       const hold = sendHold(db);
       if (recovery && hold?.deliveryId === input.id) {
         db.prepare('DELETE FROM send_hold WHERE account=?').run(config.accountId);
@@ -568,8 +573,10 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
     });
   }
   function pendingReconciliation() {
-    return use(db => config.database ? db.prepare("SELECT * FROM outgoing WHERE account=? AND status='uncertain' ORDER BY rowid")
-      .all(config.accountId).map(decode) : []);
+    return use(db => config.database ? db.prepare(`SELECT * FROM outgoing WHERE account=? AND status='uncertain'
+      AND COALESCE(json_extract(payload,'$.imageReceiptDeferredAt'),?)>=?
+      ORDER BY json_extract(payload,'$.imageReceiptDeferredAt') IS NOT NULL,rowid`)
+      .all(config.accountId, now(), now() - 600_000).map(decode) : []);
   }
   function reconcileReceipt(input: VisibleReceipt) { return receipt(input, true); }
   // Only the local manual activation command exposes this; the GUI operator

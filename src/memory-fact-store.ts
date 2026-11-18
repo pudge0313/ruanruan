@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, mkdirSync, openSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { memorySearchTerms } from './memory-tokenizer.js';
+import { memoryStrength } from './memory-retention.js';
 import type { MemoryDocument } from './semantic-memory.js';
 
 export interface MemoryScope { kind: 'private' | 'group' | 'work'; id: string }
@@ -11,14 +13,14 @@ export interface FactInput {
   subjectId: string; subjectName?: string; attribute: string; value: string; scope: MemoryScope;
   source: FactSource; assertion?: FactAssertion; validFrom?: string; validTo?: string;
   recordedAt?: string; stable?: boolean; topics?: string[]; supersedes?: string;
-  legacyId?: string; allowReintroduce?: boolean;
+  legacyId?: string; allowReintroduce?: boolean; importance?: number; changeKind?: 'update' | 'correction'; expectedRevision?: number;
 }
 export interface StoredMemoryFact {
   id: string; subjectId: string; subjectName?: string; attribute: string; value: string;
   scope: MemoryScope; assertion: FactAssertion; validFrom: string; validTo?: string;
-  recordedAt: string; status: 'active' | 'superseded' | 'forgotten'; stable: boolean;
+  recordedAt: string; status: 'active' | 'superseded' | 'retracted' | 'forgotten'; stable: boolean;
   topics: string[]; supersedes?: string; supersededBy?: string; revision: number;
-  source: FactSource; sources: FactSource[]; evidenceCount: number;
+  source: FactSource; sources: FactSource[]; evidenceCount: number; priorSources?: FactSource[]; importance?: number; changeKind: 'update' | 'correction'; strength: number;
 }
 export interface FactQuery {
   scope?: MemoryScope; scopes?: MemoryScope[]; subjectIds?: string[]; query?: string;
@@ -64,15 +66,7 @@ function queryScopes(query: FactQuery): string[] {
   return [...new Set(scopes.map(scopeKey))];
 }
 const placeholders = (items: unknown[]) => items.map(() => '?').join(',');
-const words = (text: string) => {
-  const tokens = [...text.toLowerCase().matchAll(/[a-z0-9_]+/g)].map(match => match[0]);
-  for (const match of text.matchAll(/[\p{Script=Han}]+/gu)) {
-    const block = match[0];
-    if (block.length === 1) tokens.push(block);
-    for (let i = 0; i + 1 < block.length; i++) tokens.push(block.slice(i, i + 2));
-  }
-  return [...new Set(tokens)].slice(0, 128);
-};
+const words = (text: string) => [...new Set(memorySearchTerms(text))].slice(0, 128);
 const constraintAttribute = /过敏|忌口|禁忌|不能吃|饮食限制|健康限制|allerg|dietary|restriction/iu;
 
 // This is the authoritative fact store, not an embedding index. Every row and
@@ -110,12 +104,30 @@ export function createMemoryFactStore(directory: string) {
           forgotten_at TEXT NOT NULL, revision INTEGER NOT NULL, require_explicit INTEGER NOT NULL DEFAULT 1,
           PRIMARY KEY(scope_key, subject_id, attribute));
         CREATE TABLE IF NOT EXISTS fact_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS fact_lifecycle(fact_id TEXT PRIMARY KEY,importance REAL NOT NULL DEFAULT 0.6,change_kind TEXT NOT NULL DEFAULT 'update',recorded_until TEXT);
         CREATE TABLE IF NOT EXISTS fact_forget_events(scope_key TEXT NOT NULL,event_id TEXT NOT NULL,
           PRIMARY KEY(scope_key,event_id));
         INSERT OR IGNORE INTO fact_meta VALUES('revision',0);`);
       if (!db.prepare('PRAGMA table_info(fact_tombstones)').all().some(column => column.name === 'require_explicit')) {
         db.exec('ALTER TABLE fact_tombstones ADD COLUMN require_explicit INTEGER NOT NULL DEFAULT 1');
       }
+      if (!db.prepare("SELECT 1 FROM fact_meta WHERE key='lexical_version_2'").get()) {
+        transaction(db, () => {
+          for (const row of db.prepare("SELECT * FROM facts WHERE status!='forgotten'").all())
+            indexTerms(db, String(row.id), String(row.scope_key), `${row.subject_name ?? ''} ${row.attribute} ${row.value}`, JSON.parse(String(row.topics_json)));
+          db.prepare("INSERT OR IGNORE INTO fact_meta VALUES('lexical_version_2',1)").run();
+        });
+      }
+      return fn(db);
+    } finally { db.close(); }
+  }
+  function read<T>(fn: (db: DatabaseSync) => T, absent: T): T {
+    if (!existsSync(path)) return absent;
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout=100; PRAGMA query_only=ON');
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='facts'").get()) return absent;
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='fact_lifecycle'").get()) return absent;
       return fn(db);
     } finally { db.close(); }
   }
@@ -134,6 +146,13 @@ export function createMemoryFactStore(directory: string) {
       messageId: String(source.message_id), at: String(source.at), quote: String(source.quote),
       ...(source.speaker_id ? { speakerId: String(source.speaker_id) } : {}),
     }));
+    const evidenceCount = Number(db.prepare("SELECT COUNT(*) AS count FROM (SELECT DISTINCT message_id,speaker_id FROM fact_sources WHERE fact_id=?)").get(row.id)!.count);
+    const lifecycle = db.prepare('SELECT * FROM fact_lifecycle WHERE fact_id=?').get(row.id);
+    const importance = lifecycle ? Number(lifecycle.importance) : undefined;
+    const priorSources: FactSource[] = String(row.attribute).startsWith('legacy:') ? db.prepare(`SELECT DISTINCT s.message_id,s.at,s.quote,s.speaker_id
+      FROM fact_sources s JOIN fact_legacy l ON l.fact_id=s.fact_id WHERE l.scope_key=? AND l.legacy_id=? AND s.fact_id!=?
+      AND s.quote!='' AND s.at<=? ORDER BY s.at DESC LIMIT 8`).all(row.scope_key, String(row.attribute).slice(7), row.id, row.recorded_at)
+      .map(source => ({ messageId: String(source.message_id), at: String(source.at), quote: String(source.quote), speakerId: String(source.speaker_id) })) : [];
     return {
       id: row.id, subjectId: row.subject_id, ...(row.subject_name ? { subjectName: row.subject_name } : {}),
       attribute: row.attribute, value: row.value, scope: JSON.parse(row.scope_json), assertion: row.assertion,
@@ -141,7 +160,8 @@ export function createMemoryFactStore(directory: string) {
       status: row.status, stable: !!row.stable, topics: JSON.parse(row.topics_json),
       ...(row.supersedes ? { supersedes: row.supersedes } : {}), ...(row.superseded_by ? { supersededBy: row.superseded_by } : {}),
       revision: Number(row.revision), source: sources[0], sources,
-      evidenceCount: Number(db.prepare('SELECT COUNT(*) AS count FROM fact_sources WHERE fact_id=?').get(row.id)!.count),
+      evidenceCount, ...(priorSources.length ? { priorSources } : {}), importance, changeKind: (lifecycle?.change_kind ?? 'update') as 'update' | 'correction',
+      strength: memoryStrength({ importance, reinforcementCount: evidenceCount, at: Date.parse(sources[0]?.at ?? row.recorded_at), protected: String(row.attribute).startsWith('legacy:') || !!row.stable || (row.assertion === 'plan' && row.status === 'active') }),
     };
   }
   function indexTerms(db: DatabaseSync, id: string, scope: string, text: string, topics: string[]) {
@@ -151,15 +171,17 @@ export function createMemoryFactStore(directory: string) {
   }
   function write(db: DatabaseSync, input: FactInput): FactWriteResult {
     const key = scopeKey(input.scope), subject = clean(input.subjectId, 'subject', 256);
-    const attribute = clean(input.attribute, 'attribute', 160), value = clean(input.value, 'value');
+    const attribute = clean(input.attribute, 'attribute', 160); clean(input.value, 'value'); const value = input.value.trim();
     const assertion = input.assertion ?? 'fact';
     if (!['fact', 'plan', 'reported', 'uncertain'].includes(assertion)) throw Error('Invalid fact assertion');
     const source = { ...input.source, messageId: clean(input.source.messageId, 'message ID', 500),
-      quote: clean(input.source.quote, 'evidence'), at: date(input.source.at, 'source time') };
+      quote: (clean(input.source.quote, 'evidence'), input.source.quote.trim()), at: date(input.source.at, 'source time') };
     const recordedAt = date(input.recordedAt ?? new Date().toISOString(), 'recorded time');
     const validFrom = date(input.validFrom ?? source.at, 'valid time');
     const validTo = input.validTo ? date(input.validTo, 'valid end') : undefined;
     if (validTo && validTo <= validFrom) throw Error('Fact validity end must follow its start');
+    if (input.importance !== undefined && (!Number.isFinite(input.importance) || input.importance < 0 || input.importance > 1)) throw Error('Invalid memory importance');
+    if (input.changeKind !== undefined && !['update', 'correction'].includes(input.changeKind)) throw Error('Invalid fact change kind');
     const topics = [...new Set((input.topics ?? []).map(topic => clean(topic, 'topic', 80)))].slice(0, 16);
     const sourceKey = hash([source.messageId, source.speakerId ?? '', source.quote]);
     const tombstone = db.prepare(`SELECT forgotten_at,require_explicit FROM fact_tombstones
@@ -180,6 +202,7 @@ export function createMemoryFactStore(directory: string) {
       previous = db.prepare('SELECT * FROM facts WHERE id=?').get(input.supersedes);
       if (!previous || previous.scope_key !== key || previous.subject_id !== subject || previous.attribute !== attribute
         || previous.assertion !== assertion || previous.status !== 'active') throw Error('Correction must target an active fact of the same subject, attribute, assertion and scope');
+      if (input.expectedRevision !== undefined && input.expectedRevision !== Number(previous.revision)) throw Error('Fact revision changed; realign candidates');
       if (validFrom < previous.valid_from) throw Error('An older statement cannot supersede a newer fact');
     }
     const matching = db.prepare(`SELECT * FROM facts WHERE scope_key=? AND subject_id=? AND attribute=?
@@ -194,15 +217,18 @@ export function createMemoryFactStore(directory: string) {
       db.prepare(`UPDATE facts SET subject_name=COALESCE(?,subject_name), stable=MAX(stable,?),
         topics_json=?, revision=? WHERE id=?`).run(input.subjectName ?? null, Number(input.stable ?? constraintAttribute.test(attribute)), JSON.stringify(mergedTopics), revision, id);
     } else {
-      db.prepare('INSERT INTO facts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id, key, JSON.stringify(input.scope), subject,
+      db.prepare('INSERT INTO facts(id,scope_key,scope_json,subject_id,subject_name,attribute,value,assertion,valid_from,valid_to,recorded_at,status,stable,topics_json,supersedes,superseded_by,revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id, key, JSON.stringify(input.scope), subject,
         input.subjectName ?? null, attribute, value, assertion, validFrom, validTo ?? null, recordedAt, 'active',
         Number(input.stable ?? constraintAttribute.test(attribute)), JSON.stringify(mergedTopics), previous?.id ?? null, null, revision);
-      if (previous) db.prepare("UPDATE facts SET status='superseded',valid_to=?,superseded_by=?,revision=? WHERE id=?")
-        .run(validFrom, id, revision, previous.id);
+      db.prepare('INSERT INTO fact_lifecycle(fact_id,importance,change_kind) VALUES(?,?,?)').run(id, input.importance ?? 0.6, input.changeKind ?? 'update');
+      if (previous) db.prepare("UPDATE facts SET status=?,valid_to=?,superseded_by=?,revision=? WHERE id=?")
+        .run(input.changeKind === 'correction' ? 'retracted' : 'superseded', validFrom, id, revision, previous.id);
+      if (previous) db.prepare("INSERT INTO fact_lifecycle(fact_id,recorded_until) VALUES(?,?) ON CONFLICT(fact_id) DO UPDATE SET recorded_until=excluded.recorded_until").run(previous.id, source.at);
     }
+    db.prepare('INSERT OR IGNORE INTO fact_lifecycle(fact_id,importance,change_kind) VALUES(?,?,?)').run(id, input.importance ?? 0.6, input.changeKind ?? 'update');
     db.prepare('INSERT INTO fact_sources VALUES(?,?,?,?,?,?)').run(id, sourceKey, source.messageId, source.speakerId ?? null, source.at, source.quote);
     if (input.legacyId) db.prepare('INSERT OR IGNORE INTO fact_legacy VALUES(?,?,?)').run(key, input.legacyId, id);
-    indexTerms(db, id, key, `${input.subjectName ?? ''} ${attribute} ${value} ${mergedTopics.join(' ')}`, mergedTopics);
+    indexTerms(db, id, key, `${input.subjectName ?? ''} ${attribute} ${value} ${mergedTopics.join(' ')} ${attribute.startsWith('legacy:') ? db.prepare('SELECT quote FROM fact_sources WHERE fact_id IN (SELECT fact_id FROM fact_legacy WHERE scope_key=? AND legacy_id=?)').all(key, input.legacyId ?? '').map(row => row.quote).join(' ') : ''}`, mergedTopics);
     return { action: existing ? 'merged' : 'created', fact: readFact(db, db.prepare('SELECT * FROM facts WHERE id=?').get(id)) };
   }
   function upsert(input: FactInput): FactWriteResult { return use(db => transaction(db, () => write(db, input))); }
@@ -218,10 +244,11 @@ export function createMemoryFactStore(directory: string) {
     }
     clauses.push("f.status!='forgotten'");
     if (!query.includeHistory) {
+      clauses.push("f.status!='retracted'");
       const at = date(query.at ?? new Date().toISOString(), 'query time');
       // A plan is useful before the scheduled date. Facts still obey their
       // validity window; a recorded future plan is not a current activity.
-      clauses.push("((f.assertion='plan' AND f.recorded_at<=?) OR f.valid_from<=?) AND (f.valid_to IS NULL OR f.valid_to>?)"); params.push(at, at, at);
+      clauses.push("((f.assertion='plan' AND f.recorded_at<=? AND ((SELECT recorded_until FROM fact_lifecycle WHERE fact_id=f.id) IS NULL OR (SELECT recorded_until FROM fact_lifecycle WHERE fact_id=f.id)>?) AND (f.status='active' OR (SELECT recorded_until FROM fact_lifecycle WHERE fact_id=f.id) IS NOT NULL)) OR (f.assertion!='plan' AND f.valid_from<=? AND (f.valid_to IS NULL OR f.valid_to>?)))"); params.push(at, at, at, at);
     }
     return { clauses, params, scopes };
   }
@@ -239,11 +266,11 @@ export function createMemoryFactStore(directory: string) {
     return db.prepare(`SELECT f.* FROM facts f WHERE ${clauses.join(' AND ')}
       ORDER BY ${score} f.stable DESC,f.recorded_at DESC,f.id LIMIT ?`).all(...params, ...lookup, all && query.limit === undefined ? -1 : limit).map(row => readFact(db, row));
   }
-  const search = (query: FactQuery) => use(db => select(db, query));
+  const search = (query: FactQuery) => read(db => select(db, query), []);
   const get = (id: string, query: FactQuery) => search({ ...query, ids: [id], includeHistory: query.includeHistory ?? true, limit: 1 })[0];
   // Call with resolved participants and no keyword to obtain a small set of
   // stable constraints even when a new message never says "remember".
-  const constraints = (query: FactQuery) => use(db => select(db, query, true));
+  const constraints = (query: FactQuery) => read(db => select(db, query, true), []);
   function importLegacy(notes: LegacyFactNote[], context: LegacyFactContext) {
     return use(db => transaction(db, () => {
       const result = { imported: 0, merged: 0, skipped: 0, suppressed: 0 };
@@ -296,7 +323,7 @@ export function createMemoryFactStore(directory: string) {
     return use(db => transaction(db, () => {
       const scopes=queryScopes(query);
       if(query.eventId&&scopes.every(key=>db.prepare('SELECT 1 FROM fact_forget_events WHERE scope_key=? AND event_id=?').get(key,query.eventId!))) {
-        return {ids:[] as string[],documentIds:[] as string[],count:0,
+        return {ids:[] as string[],documentIds:[] as string[],sourceMessageIds:[] as string[],count:0,
           revision:Number(db.prepare("SELECT value FROM fact_meta WHERE key='revision'").get()!.value)};
       }
       const { clauses, params } = selection({ ...query, ids: undefined, includeHistory: true });
@@ -322,6 +349,7 @@ export function createMemoryFactStore(directory: string) {
       const targets = db.prepare(`SELECT f.* FROM facts f WHERE ${clauses.join(' AND ')}`).all(...params);
       const requestedSlots=query.subjectIds?.length&&query.attributes?.length
         ?scopes.flatMap(key=>query.subjectIds!.flatMap(subject=>query.attributes!.map(attribute=>({key,subject,attribute})))):[];
+      const sourceMessageIds = new Set<string>();
       const ids: string[] = [], revision = targets.length||requestedSlots.length ? bump(db) : Number(db.prepare("SELECT value FROM fact_meta WHERE key='revision'").get()!.value);
       for (const target of targets) {
         // A fact's revisions are one forgettable item. Unrelated attributes and
@@ -331,6 +359,7 @@ export function createMemoryFactStore(directory: string) {
           .all(target.scope_key, target.subject_id, target.attribute,...(query.eventId?[forgottenAt]:[]));
         for (const version of versions) {
           const id = String(version.id); ids.push(id);
+          for (const source of db.prepare('SELECT message_id FROM fact_sources WHERE fact_id=?').all(id)) sourceMessageIds.add(String(source.message_id));
           db.prepare("UPDATE facts SET status='forgotten',value='',subject_name=NULL,topics_json='[]',revision=? WHERE id=?").run(revision, id);
           db.prepare("UPDATE fact_sources SET quote='' WHERE fact_id=?").run(id);
           db.prepare('DELETE FROM fact_terms WHERE fact_id=?').run(id);
@@ -347,19 +376,20 @@ export function createMemoryFactStore(directory: string) {
           revision=excluded.revision,require_explicit=excluded.require_explicit`)
         .run(slot.key,slot.subject,slot.attribute,forgottenAt,revision,Number(!query.allowFutureEvidence));
       if(query.eventId)for(const key of scopes)db.prepare('INSERT OR IGNORE INTO fact_forget_events VALUES(?,?)').run(key,query.eventId);
-      return { ids, documentIds: ids.map(id => `fact:${id}`), count: ids.length, revision };
+      return { ids, sourceMessageIds: [...sourceMessageIds], documentIds: ids.map(id => `fact:${id}`), count: ids.length, revision };
     }));
   }
   function documents(query: FactQuery): MemoryDocument[] {
-    return use(db => select(db, query, false, true)).map(fact => ({ id: `fact:${fact.id}`, kind: 'fact',
+    return read(db => select(db, query, false, true), [] as StoredMemoryFact[]).map(fact => ({ id: `fact:${fact.id}`, kind: 'fact',
       text: `${fact.subjectName ?? fact.subjectId} ${fact.attribute}：${fact.value}`,
       at: Date.parse(fact.recordedAt), sourceIds: fact.sources.map(source => source.messageId),
       provenance: fact.assertion, ...(fact.validTo ? { expiresAt: fact.validTo } : {}),
-      revision: String(fact.revision), shared: false,
+      revision: String(fact.revision), shared: false, importance: fact.attribute.startsWith('legacy:') ? undefined : fact.importance, reinforcementCount: fact.evidenceCount,
+      lastReinforcedAt: Date.parse(fact.source.at), protected: fact.stable || (fact.assertion === 'plan' && fact.status === 'active'),
     }));
   }
   function knownSubjects(query: FactQuery) {
-    return use(db => {
+    return read(db => {
       const { clauses, params } = selection(query);
       if(query.query) {clauses.push('f.subject_name IS NOT NULL AND instr(?,f.subject_name)>0');params.push(query.query);}
       const rows = db.prepare(`SELECT f.subject_id,MAX(f.subject_name) AS subject_name,
@@ -367,12 +397,12 @@ export function createMemoryFactStore(directory: string) {
         GROUP BY f.subject_id ORDER BY f.subject_id LIMIT ?`).all(...params, Math.min(1000, query.limit ?? 100));
       return rows.map(row => ({ subjectId: String(row.subject_id), ...(row.subject_name ? { subjectName: String(row.subject_name) } : {}),
         topics: [...new Set((JSON.parse(String(row.topics)) as string[][]).flat())] }));
-    });
+    }, []);
   }
   function revision(scope?: MemoryScope) {
-    return use(db => scope ? Number(db.prepare(`SELECT MAX(revision) AS revision FROM (
+    return read(db => scope ? Number(db.prepare(`SELECT MAX(revision) AS revision FROM (
       SELECT revision FROM facts WHERE scope_key=? UNION ALL SELECT revision FROM fact_tombstones WHERE scope_key=?)`).get(scopeKey(scope), scopeKey(scope))?.revision ?? 0)
-      : Number(db.prepare("SELECT value FROM fact_meta WHERE key='revision'").get()!.value));
+      : Number(db.prepare("SELECT value FROM fact_meta WHERE key='revision'").get()!.value), 0);
   }
-  return { path, upsert, importLegacy, search, get, constraints, forget, documents, revision, knownSubjects };
+  return { path, upsert, importLegacy, search, get, constraints, forget, documents, revision, knownSubjects, migrate: () => use(() => undefined) };
 }

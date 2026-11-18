@@ -186,7 +186,7 @@ export async function reviewCharacterReply(options: CodexRunOptions, draft: Code
         timing: {...draft.timing, elapsedMs: (draft.timing?.elapsedMs ?? 0) + report.elapsedMs}};
     }
     const facts = options.turnFacts;
-    const world = facts || options.turnContext ? undefined : memory.life.snapshot();
+    const world = facts || options.turnContext ? undefined : memory.life.chatSnapshot(memory.dir,options.prompt);
     const forgotten = memory.load().forgotten ?? [];
     const scope = c?.person?.audience ?? c?.peerId;
     function socialBinding(candidate: CodexRunResult) {

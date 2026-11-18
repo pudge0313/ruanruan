@@ -48,6 +48,45 @@ class BudgetTests(unittest.TestCase):
             child.assert_not_called()
         self.assertEqual(json.loads((self.directory / 'status.json').read_text())['state'], 'stopped')
 
+    def test_life_admits_only_when_pending_work_is_held(self):
+        queue = self.root / 'queue'
+        queue.mkdir()
+        (self.root / 'bridge.json').write_text(json.dumps({'queueDirectory': str(queue)}))
+        with sqlite3.connect(queue / 'channel.sqlite3') as db:
+            db.executescript("""
+                CREATE TABLE incoming(account TEXT,status TEXT);
+                CREATE TABLE outgoing(account TEXT,status TEXT);
+                CREATE TABLE send_hold(account TEXT);
+                CREATE TABLE channel_pause(account TEXT);
+                CREATE TABLE ui_lease(expires INTEGER);
+                INSERT INTO send_hold VALUES ('ruanruan');
+                INSERT INTO incoming VALUES ('ruanruan','pending');
+                INSERT INTO outgoing VALUES ('ruanruan','queued');
+            """)
+            self.assertFalse(budget.foreground_busy([self.app], life=True))
+            self.assertTrue(budget.foreground_busy([self.app]))
+            for statement in [
+                "INSERT INTO incoming VALUES ('second','pending')",
+                "UPDATE incoming SET status='processing'",
+                "UPDATE outgoing SET status='ready'",
+                "INSERT INTO channel_pause VALUES ('ruanruan')",
+            ]:
+                db.execute(statement)
+                db.commit()
+                self.assertTrue(budget.foreground_busy([self.app], life=True), statement)
+                db.executescript("""DELETE FROM incoming; DELETE FROM outgoing; DELETE FROM channel_pause;
+                    INSERT INTO incoming VALUES ('ruanruan','pending');
+                    INSERT INTO outgoing VALUES ('ruanruan','queued');""")
+
+    def test_expired_life_does_not_launch_child(self):
+        self.put('job.json', {'kind': 'life', 'life': {'latestStartAt': 1000}})
+        with patch.object(budget.subprocess, 'call') as child:
+            self.assertEqual(budget.run_job(self.directory, ['never-start']), 0)
+            child.assert_not_called()
+        status = json.loads((self.directory / 'status.json').read_text())
+        self.assertEqual(status['state'], 'stopped')
+        self.assertIn('未调用模型', status['phase'])
+
     def test_send_and_receipt_phases_defer_background_after_generation_finishes(self):
         queue=self.root/'queue';queue.mkdir()
         (self.root/'bridge.json').write_text(json.dumps({'queueDirectory':str(queue)}))

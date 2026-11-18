@@ -58,12 +58,15 @@ export interface CodexRunOptions {
   mode: ExecutionMode;
   images?: string[];
   timeoutMs?: number;
+  idleTimeoutMs?: number;
   signal?: AbortSignal;
   onEvent?: (event: any) => void;
   onTextDelta?: (text: string) => void;
 }
 
 export interface CodexRunResult {
+  stalled?: boolean;
+  compactions?: number;
   // Host-observed dynamic tool attempts in this turn, including failed calls.
   toolCalls?: number;
   replyDecision?: import('../reply-decision.js').ReplyDecisionReport;

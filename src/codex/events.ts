@@ -11,6 +11,7 @@ export interface CodexFileChange {
 }
 
 export interface ParsedCodexOutput extends TokenUsage {
+  compactions?: number;
   usageDetails?:UsageDetails;
   inputTokens?: number;
   threadId?: string;
@@ -35,6 +36,7 @@ export function parseCodexOutput(stdout: string, stderr: string, exitCode: numbe
   let inputTokens: number | undefined;
   const usageEvents:unknown[]=[];
   let eventError: string | undefined;
+  const compactions = new Set<string>();
   const messages: string[] = [];
   const finalMessages: string[] = [];
   const legacyMessages: string[] = [];
@@ -65,6 +67,8 @@ export function parseCodexOutput(stdout: string, stderr: string, exitCode: numbe
 
     const item = event.item;
     if (!item || typeof item !== 'object') continue;
+
+    if (event.type === 'item.completed' && item.type === 'context_compaction') compactions.add(String(item.id ?? rawLine));
 
     if (event.type === 'item.completed' && item.type === 'agent_message' && typeof item.text === 'string') {
       messages.push(item.text);
@@ -103,6 +107,7 @@ export function parseCodexOutput(stdout: string, stderr: string, exitCode: numbe
   }
 
   return {
+    ...(compactions.size ? { compactions: compactions.size } : {}),
     inputTokens,
     ...sumReportedUsage(usageEvents.map(tokenUsage)),
     ...(usageEvents.length?{usageDetails:{source:'codex-cli',scope:'reported_turns',raw:usageEvents,observedCalls:usageEvents.length}}:{}),

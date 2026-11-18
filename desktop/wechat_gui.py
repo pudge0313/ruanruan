@@ -317,9 +317,15 @@ print(json.dumps(result))
                     not isinstance(value, str) or len(value) > 22000 for value in expected):
                 raise ValueError('Invalid composer content')
             if action == 'append_composer':
-                delivery = bridge_call('active-delivery', {'leaseId': args['leaseId']})['delivery']
+                if not OPERATOR_MODE:
+                    delivery = bridge_call('active-delivery', {'leaseId': args['leaseId']})['delivery']
                 if delivery.get('kind') != 'text' or text != delivery.get('text', ''):
                     raise ValueError('Only the active reviewed reply may be appended')
+            focus = args.get('focus')
+            if focus is not None and (action != 'append_composer' or delivery.get('mention')
+                    or not isinstance(focus, list) or len(focus) != 2
+                    or any(type(point) is not int or not 0 <= point < 16384 for point in focus)):
+                raise ValueError('Expected composer coordinates for a reply without a native mention')
             code = '''import json,subprocess,sys,time,uuid
 request=json.load(sys.stdin)
 def keys(*values):
@@ -341,6 +347,9 @@ def read():
  if len(value)>22000:raise ValueError('Composer text is too long')
  return value
 if request['action']=='append_composer':
+ if request.get('focus'):
+  x,y=map(str,request['focus'])
+  subprocess.run(['xdotool','mousemove','--sync',x,y,'click','--repeat','1','1'],check=True,timeout=5)
  keys('ctrl+End')
  if request['text']:
   owner=subprocess.Popen(['xclip','-selection','clipboard','-in','-quiet'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
@@ -360,7 +369,7 @@ print(json.dumps(result,ensure_ascii=False))
 '''
             result = run(['docker', 'exec', '-i', '-u', 'abc', '-e', 'DISPLAY=:1', CONTAINER,
                           '/lsiopy/bin/python3', '-c', code],
-                         json.dumps({'action': action, 'text': text, 'expected': expected}, ensure_ascii=False).encode())
+                         json.dumps({'action': action, 'text': text, 'expected': expected, 'focus': focus}, ensure_ascii=False).encode())
             return json.loads(result)
         if action == 'click':
             x, y = int(args['x']), int(args['y'])

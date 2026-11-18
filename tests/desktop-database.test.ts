@@ -245,6 +245,29 @@ test('uncertain sends retain incoming events across restart and resume only afte
   assert.equal(restarted.claimDelivery(),undefined,'reconciliation never requeues the original send');
 });
 
+test('an unmatched image releases only its own lease and remains available for exact reconciliation',t=>{
+  const f=fixture(t),photo=f.store.enqueue({peerId:'owner',clientId:'unmatched',kind:'image',file:f.screen,context:'',profile:'control'});
+  const active=f.store.claimDelivery()!;f.store.authorizeDelivery(photo.id);
+  const next=f.store.enqueue({peerId:'owner',clientId:'after-photo',kind:'text',text:'你好',context:'',profile:'control'});
+  const receipt={id:photo.id,leaseId:active.leaseId!,uiLabel:'管理者'};
+  assert.equal(f.store.receipt({...receipt,status:'uncertain',receiptIssue:'image-unmatched',error:'hash differs'}).status,'uncertain');
+  const restarted=createDesktopStore(f.config,()=>f.proof('out').createdAt);
+  assert.equal(restarted.status().sendPaused,false);
+  const incoming=f.incoming(f.proof('in',2));
+  assert.equal(restarted.takeIncoming()?.seq,incoming.seq);
+  assert.deepEqual(restarted.pendingReconciliation().map(item=>item.id),[photo.id]);
+  const later=createDesktopStore(f.config,()=>f.proof('out').createdAt+601_000);
+  assert.deepEqual(later.pendingReconciliation(),[]);
+  assert.equal(later.getDelivery(photo.id).status,'uncertain');
+  assert.equal(restarted.claimDelivery()?.id,next.id);
+  restarted.authorizeDelivery(next.id);
+  const proof={...f.proof('out'),messageType:3,text:'[图片]',fileMd5:createHash('md5').update(png).digest('hex')};
+  assert.throws(()=>restarted.reconcileReceipt({...receipt,status:'sent',database:{...proof,fileMd5:'0'.repeat(32)}}),/content/);
+  assert.equal(restarted.reconcileReceipt({...receipt,status:'sent',database:proof}).status,'sent');
+  assert.equal(restarted.getDelivery(next.id).status,'ready');
+  assert.equal(restarted.claimDelivery(),undefined);
+});
+
 test('receipt recovery never clears an independent account security pause',t=>{
   const f=fixture(t),task=f.store.enqueue({peerId:'owner',clientId:'security',kind:'text',text:'你好',context:'',profile:'control'});
   const active=f.store.claimDelivery()!;f.store.authorizeDelivery(task.id);

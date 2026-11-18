@@ -111,7 +111,9 @@ class DeliveryRecoveryTests(unittest.TestCase):
                 raise AssertionError(method)
         def control(action,args):
             events.append(action)
-            if action=='append_composer':return {'text':delivery['text']}
+            if action=='append_composer':
+                self.assertEqual(args['focus'],[340,525])
+                return {'text':delivery['text']}
             return {}
         owner=[screen] if after_click else [driver.DesktopWindowMinimizedError('minimized'),screen]
         with patch.object(driver,'ensure_owner',side_effect=owner),patch.object(driver,'inspected_view',return_value=screen) as inspect,\
@@ -128,7 +130,7 @@ class DeliveryRecoveryTests(unittest.TestCase):
                 self.assertTrue(driver._deliver(Reader(),{'uiLabel':'fixture'},delivery));recovery.assert_not_called()
                 self.assertEqual(events[0],'restore_window');self.assertTrue(inspect.call_args_list[0].kwargs['full'])
             self.assertEqual(events.count('append_composer'),1)
-            self.assertEqual(events.count('click'),2,'editor focus and one Send click only')
+            self.assertEqual(events.count('click'),1,'only the Send click is a separate GUI command')
 
     def test_before_send_restore_keeps_the_same_reviewed_text_and_sends_once(self):self.run_delivery()
     def test_after_click_only_uncertain_receipt_is_recorded_without_another_send(self):self.run_delivery(after_click=True)

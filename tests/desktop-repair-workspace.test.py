@@ -109,7 +109,7 @@ class WorkspaceTests(unittest.TestCase):
         self.put(incident/'failure.png','failure fixture')
         self.put(incident/'before.png','before fixture')
         original={'stage':'mention','screenshot':str(incident/'failure.png'),
-            'beforeScreenshot':str(incident/'before.png'),'observations':{'ocrItems':[{'text':'玲','score':.7}]}}
+            'beforeScreenshot':str(incident/'before.png'),'observations':{'ocrItems':[{'text':'丁','score':.7}]}}
         self.put(incident/'incident.json',json.dumps({'evidence':original}))
         workspace=repair.create_workspace(incident,project=self.project,data=self.data)
         root=Path(workspace['path']);local=root/'.repair-evidence'

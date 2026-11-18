@@ -1,16 +1,91 @@
-# Ruanruan V1.1.0
+# Ruanruan V1.2.0
 
 [简体中文](README.md) | **English**
 
 **A persistent WeChat character agent built around the official client and independent reply review.**
 
-Ruanruan addresses the generic assistant voice, factual drift and state discontinuity that emerge in long-running character conversations. It combines read-only incremental database intake with visible GUI sending, supporting private/group conversations, text, images, videos, a private media library and voice-transcription input. Fixed persona constraints, dynamic life state, evidence-linked memory and an M1/M2/M3 review-and-delivery pipeline support continuous interaction across conversations.
+Ruanruan reads new messages from the official Linux WeChat client and sends replies through its visible interface. She can chat privately or in groups, share media, remember earlier conversations and make plans around her shifts. A separate live API exposes the same persona to a streaming client.
 
-The goal is consistent identity, facts, relationships and behavior across repeated chats and restarts, with natural, warm expression. Long-term stability requires continued observation; the examples below show actual conversational behavior.
+[Models and APIs](#model-integration-and-recommendations) · [Before deployment](#before-you-deploy) · [Deployment sequence](#deployment-sequence) · [AI deployment prompt](#copy-into-codex-or-another-coding-agent) · [Conversation examples](#conversation-examples)
 
-[Features](#core-features) · [Examples](#conversation-examples) · [Models](#model-integration-and-recommendations) · [Deployment](#quick-start-and-deployment) · [Technical design](#technical-design)
+**V1.2.0 · 2026-11-18 · Persona V2.** This release updates long-term memory, heartbeat storylines and image delivery. New installations start with an empty database. [Changes](docs/CHANGELOG.en.md) · [Validation](docs/VALIDATION-1.2.0.en.md) · [Database setup](docs/DATABASE.en.md) · [Deployment](docs/DEPLOYMENT.en.md)
 
-**Current source snapshot: V1.1.0 (2026-11-17).** [Validation: eight regression tests remain failing](docs/VALIDATION-1.1.0.md). [Changes](docs/CHANGELOG.en.md) · [Database architecture and empty-state deployment](docs/DATABASE.en.md) · [Live API](docs/LIVE-API.md). Software and persona versions are separate; the active persona remains V2. Only schema and initialization code are shipped, without runtime databases, conversation records or precomputed vectors.
+## Model integration and recommendations
+
+### Which model runs where
+
+These are the V1.2.0 role examples and a deployed API configuration. Check model IDs, reasoning settings and the fast tier against your provider. In API mode, M1 and M3 reach the selected provider through the local Codex runner and use that API account. With the Codex backend selected, generation uses the signed-in account. [Role configuration](character-models.example.json)
+
+| Stage | Reference model and settings | When and how it runs |
+| --- | --- | --- |
+| M0 participation | `gpt-5.6-luna` · `none` · `default` | Direct Responses request when participation needs a decision. Eligible private messages, native mentions and quotes go straight to generation. |
+| M1 dialogue | `gpt-6-luna` · `none` · `fast` | Codex app-server resumes the character thread, generates the reply and can look up memories or media. |
+| M2 factual review and re-review | `gpt-6-luna` · `none` · `fast` | Independent `/responses` request in API mode. Simple greetings can pass local checks. A revised draft is reviewed again. |
+| M3 revision | `gpt-6-luna` · `none` · `fast` | A separate runner session revises once when the first review identifies a specific issue. |
+| Life decisions, memory extraction and summaries | `gpt-6-luna` · `low` · `default` | Life decisions use the heartbeat backend. Background consolidation can use the selected API with `scope: character`. Local ticks and lexical searches run without a language model. |
+| Visual recovery and isolated code repair | `gpt-6.1-sol` · `high` · `default` | Configured separately. Visual recovery handles eligible GUI faults. Code repair runs in a separate Codex CLI job. Ordinary OCR uses local RapidOCR and ONNX Runtime. |
+| Optional live chat | The OpenAI example uses `gpt-6-luna` with `low` or `none` | Separate `POST /v1/chat` endpoint. Review starts off. When enabled, the OpenAI configuration defaults to `gpt-6-sol` / `medium` for review. |
+
+### External services and credentials
+
+Text chat requires a working generation backend. To reproduce the full API configuration above, also configure an API provider for M0. Set up the optional services according to the features you need.
+
+| Service | When it makes a request | What to prepare |
+| --- | --- | --- |
+| Codex backend or OpenAI-compatible model provider | Generation, review, revision and selected background tasks | A Codex login for the service user, or a base URL, API key and model access. The main chat API needs Responses, streaming and tool calls. Select it in `llm.json` and set `useRoleModels: true` to use the role-specific IDs. |
+| Semantic embedding API | Background indexing and eligible semantic lookups | Optional `/embeddings`. The reference profile is `text-embedding-3-small`, 1,536 dimensions, in `providers/openai-embeddings.json`. Local facts and full-text search also work on their own. |
+| Speech transcription | An audio message has no usable WeChat transcript | Optional `/audio/transcriptions`. Select the provider and its actual model in `providers/asr.json`. One deployed configuration uses `gpt-transcribe`. |
+| Image generation | A selected image plan proceeds after foreground delivery | Optional `/images/edits`, an accessible image model and your own character reference art. One deployed configuration uses `gpt-image-2.5-flare`. Existing local media can be shared independently. |
+| MemeCub | Search and download an external sticker | Optional MemeCub key in `providers/memecub.json`. Local stickers use a separate media directory. |
+| Open-Meteo | Background character weather and optional fishing location/forecast lookups | The client uses the keyless weather endpoint. Supply the character's city and optional coordinates. Chat reads the local weather cache. |
+
+SQLite, FTS5, sqlite-vec and desktop OCR run locally. A Windows streaming client supplies its own comment collector, speech synthesis and avatar. It calls the Linux dialogue API for text.
+
+### Recommendations for Chinese character dialogue
+
+**For Chinese conversations, try DeepSeek V4.1 Flash or Gemini 3.8 Flash first.** In the author's experience with this project, these models more readily produce natural Chinese phrasing, character voice and group-chat responses. This recommendation reflects the current persona prompts and conversational setting; results depend on configuration, model version and provider.
+
+Use the model ID shown by your provider or gateway. Verify Responses streaming and tool calls before switching the main dialogue.
+
+## Quick start and deployment
+
+### Before you deploy
+
+| Item | What to prepare | How to check |
+| --- | --- | --- |
+| Host and access | The reference platform is x86_64 Linux with system and user systemd services. Choose a permanent service user with Docker access and privileges to install the project’s system units and network rules. | `uname -m`, `systemctl --user status`, `docker info` |
+| Runtime | Node.js ≥ 22.13.0, npm, Python ≥ 3.11, Git, Docker Engine and Compose plugin, and a compatible Codex CLI/app-server on the service user’s path. | `node -v`, `python3 --version`, `docker compose version`, `codex app-server --help` |
+| Network and desktop | Provide SSH or trusted HTTPS access, a desktop password, `ip`, `iptables` and `flock`. Choose a free private IPv4 subnet. The host needs access to source, npm packages, container registries and your model endpoint. | Inspect `ip -4 route`, existing Docker networks and listening ports. Put `WCB_WECHAT_SUBNET` in `/etc/ruanruan/desktop-network.env`. |
+| Storage and memory | Choose a checkout, a private runtime directory and a backup destination. The desktop template has a 1,200 MiB memory limit. The reader, OCR, Node, builds and OS need additional capacity. | Check `free -h` and `df -h` before pulling images. |
+| WeChat and model accounts | Have an authorized WeChat account, its signed-in phone and an identifiable administrator contact. Choose a model backend and obtain its login or provider key. | Complete QR login and phone confirmation in person. Store API keys locally in files with mode `0600`. |
+| Optional inputs | Bring your media library, character reference images for generation, and any desired embedding, ASR, MemeCub or live client credentials. | Verify text chat first, then enable the features you need. [Deployment guide](docs/DEPLOYMENT.en.md) |
+
+### Deployment sequence
+
+1. **Clone and build** as the service user. Installation builds `dist/`, and the desktop build creates `dist-desktop/`.
+
+   ```bash
+   git clone https://github.com/Yaro-lu/ruanruan.git ruanruan
+   cd ruanruan
+   npm ci
+   npm run build:desktop
+   ```
+
+2. **Create private application data.** For a fresh install, copy `desktop/bridge.example.json` and `character-models.example.json`, link persona V2, set host paths and configure credentials. Keep `enabled: false`. For an upgrade, back up and preserve identities, cursors and receipts.
+3. **Check offline, then start the desktop.** Run the guide’s selected tests with temporary data, configure the subnet and service paths, install manual takeover, and start direct networking before the GUI. Open the desktop over SSH forwarding or trusted HTTPS.
+4. **Log in and verify the identities.** The account holder scans and confirms on the phone. Verify the character account and administrator contact. Install the reader and run `python3 desktop/database_operator.py --prepare` while transport is disabled. Check the binding and initial intake position.
+5. **Activate and accept.** Use the complete `node desktop/activate.mjs --transport database` invocation in the guide. From your own account, send a normal message and verify the reply, its server receipt and takeover release. Build the separate `/v1/chat` service if you need live chat. [Step-by-step commands and upgrades](docs/DEPLOYMENT.en.md) · [Live protocol](docs/LIVE-API.md)
+
+### Copy into Codex or another coding agent
+
+```text
+Deploy V1.2.0 of https://github.com/Yaro-lu/ruanruan on this Linux host. Read README.en.md, AGENTS.md, desktop/AGENTS.md and docs/DEPLOYMENT.en.md first. Verify the checkout version and service user.
+1. Detect an existing installation and inspect runtimes, disk, memory, ports and Docker networks. Initialize fresh private data for a new install, or back up an existing one. Scope changes to this project.
+2. List the WeChat login, owner binding, model endpoint and optional services I need. Give me the local credential filenames and permissions so I can enter secrets on the host. Configure M0–M3 from the role example and report the effective provider, model, effort and transport.
+3. Install dependencies, build the desktop and run offline checks against temporary data. Configure persona V2, data paths, subnet, systemd and manual takeover. Start the login desktop and give me the local access URL.
+4. Wait for me to scan the QR code, approve on my phone and verify identities. Run --prepare with transport disabled. Verify the binding and intake position before activation. Use a normal message I initiate to verify intake, the reply and the server receipt. Enable optional capabilities as requested.
+5. Report the actual access URL, data and backup locations, service and log commands, offline results, service health, real delivery status and any remaining human steps.
+```
 
 ## Core features
 
@@ -26,84 +101,27 @@ The goal is consistent identity, facts, relationships and behavior across repeat
 - **Sleep and life rhythm:** Checks every 15 minutes while awake and two hours while asleep; group intake pauses during sleep, and private chat uses a multiple-message wake threshold.
 - **Separate live interface:** POST /v1/chat reuses the persona with viewer identity, idle speech and playback feedback; live memories remain separate from private WeChat context.
 
+Location-sensitive heartbeat threads can continue when the character arrives at the right place. Without new progress, a thread waits for its next eligible opportunity.
+
 ## Conversation examples
 
-These project conversation excerpts illustrate continuity across time, group banter and restraint about unknown information. They demonstrate voice and interaction, rather than quantified evidence of long-term stability or model superiority. Screenshots preserve the original Chinese conversations.
+### A chat during a shift
 
-<table>
-  <tr>
-    <th width="33%">Continuity across time</th>
-    <th width="33%">Natural group banter</th>
-    <th width="33%">Not inventing unknown details</th>
-  </tr>
-  <tr>
-    <td valign="top" align="center"><img src="docs/images/chat-continuity.jpg" alt="A private chat continuing an earlier topic" width="270"></td>
-    <td valign="top" align="center"><img src="docs/images/group-banter.png" alt="A group chat with a playful guess and follow-up" width="270"></td>
-    <td valign="top" align="center"><img src="docs/images/group-uncertainty.png" alt="A group reply declining to invent private information" width="270"></td>
-  </tr>
-</table>
+A question about work leads from stocking shelves to cooking noodles on a day off.
 
-## Model integration and recommendations
+![A chat during a shift](docs/images/wechat-store-chat.png)
 
-### Integration paths
+### Making plans for West Lake
 
-The project supports **Codex CLI** and **OpenAI-format model APIs**. Both use the local Codex CLI `app-server` for orchestration, with a configurable model source:
+An earlier idea becomes a plan for Friday afternoon. The two have yet to pick a meeting place.
 
-| Path | Behavior |
-| --- | --- |
-| Codex CLI | Uses the runtime user's logged-in Codex backend for model sessions and character-tool orchestration. |
-| OpenAI-compatible API | Configures a provider `baseUrl`, model ID and separate credentials. The current main conversation path requires the **Responses API**, including `/responses`, streaming and tool calling. |
+![Making plans for West Lake](docs/images/wechat-west-lake-plan.png)
 
-A Chat-Completions-only service needs a gateway that provides Responses conversion; an “OpenAI-compatible” label alone is insufficient. Embeddings, ASR and image generation have separate interfaces and configuration. See [llm.ts](src/llm.ts) and [OpenAI's custom-provider documentation](https://developers.openai.com/codex/config-advanced/).
+### A familiar exchange
 
-### Recommendations for Chinese character dialogue
+An emoji opens the conversation. When the other person says they miss her, Ruanruan answers in kind.
 
-**For Chinese conversations, try DeepSeek V4.1 Flash or Gemini 3.8 Flash first.** In the author's experience with this project, these models more readily produce natural Chinese phrasing, character voice and group-chat responses. This recommendation reflects the current persona prompts and conversational setting; results depend on configuration, model version and provider.
-
-| Model | Reference model ID | Integration considerations |
-| --- | --- | --- |
-| [DeepSeek V4.1 Flash](https://api-docs.deepseek.com/updates/) | Official API: `deepseek-flash` | Use a Responses-compatible endpoint and supported reasoning parameters. |
-| [Gemini 3.8 Flash](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-8-flash) | Official ID: `gemini-3.8-flash` | Use a service or gateway with Responses compatibility; provider mappings determine the actual configured model ID. |
-
-Generation, review and revision are separate roles. They may use independent calls to the same model or separately configured models. The repository's GPT IDs are example settings, not a provider restriction. Check that generation, review, revision and background-task model IDs all exist on the selected service. See [deployment](docs/DEPLOYMENT.en.md).
-
-## Quick start and deployment
-
-### Requirements
-
-| Component | Requirement |
-| --- | --- |
-| Operating system | Linux with systemd, Docker and Compose |
-| Runtime | Node.js ≥ 22.13.0, Python ≥ 3.11 |
-| Model orchestration | Compatible Codex CLI/app-server; a logged-in Codex backend or Responses-compatible API service |
-| Local recognition | RapidOCR and ONNX Runtime for UI verification |
-| Initial configuration | Models/credentials, host paths/interfaces, optional private media and a WeChat account logged in through a human QR scan |
-
-### Deployment sequence
-
-1. **Prepare configuration.** Adapt paths, networking, credentials and media using the [deployment guide](docs/DEPLOYMENT.en.md), keeping automatic intake/sending disabled.
-2. **Check out and build.**
-
-   ```bash
-   git clone https://github.com/Yaro-lu/ruanruan.git ruanruan
-   cd ruanruan
-   npm ci
-   npm run build:desktop
-   ```
-
-3. **Validate offline first.** Check character, review and memory logic with temporary files and mock data:
-
-   ```bash
-   npm test
-   ```
-
-   The deployment guide includes Python desktop checks and a first-install subset. Offline success is not live WeChat acceptance.
-4. **Configure the desktop and log in.** Open the isolated desktop through an SSH tunnel. A human scans, confirms on the phone and verifies both account identities and the unique owner label.
-5. **Prepare and activate.** Install the read-only reader and run `--prepare` to save bindings/watermarks. Activate only after verification, with human normal-chat acceptance.
-
-Existing installations retain identities, sessions, cursors, holds and receipts. The [deployment guide](docs/DEPLOYMENT.en.md) covers installation, backups/recovery and a copyable AI prompt. The [desktop operations reference](desktop/README.md) is currently in Chinese.
-
----
+![A familiar exchange](docs/images/wechat-familiar-chat.png)
 
 ## Technical design
 
@@ -164,7 +182,8 @@ flowchart TD
     UI --> SEND["Send once through the client"]
     SEND --> RECEIPT{"New outgoing record matches target, text/media, mentions and server ID?"}
     RECEIPT -->|Yes| DONE["Persist sent receipt and actual delivery"]
-    RECEIPT -->|Unconfirmed| HOLD["Hold and inspect; do not automatically resend"]
+    RECEIPT -->|Verified image, no exact receipt| PEND["Keep this image pending, continue the queue"]
+    RECEIPT -->|Other uncertain delivery| HOLD["Hold for inspection"]
     classDef remote fill:#f3e8ff,stroke:#7e22ce,color:#3b0764,stroke-width:2px;
     classDef local fill:#eff6ff,stroke:#2563eb,color:#172554;
     classDef held fill:#fff7ed,stroke:#c2410c,color:#7c2d12;
@@ -274,7 +293,7 @@ Scope restrictions apply before two candidate paths:
 2. Cosine vector search returns 16 candidates.
 3. The paths are fused with `Σ 1 / (30 + rankIndex)`, where `rankIndex` starts at zero, returning 5 records. **There is no additional LLM reranking request.**
 
-Brief greetings, missing vector configuration or unavailable indexes use local retrieval. Query embedding defaults to a one-second timeout, configurable from 200 to 3,000 milliseconds, then falls back to lexical results.
+Brief greetings can use local recall. For a substantive turn with an available index, the query embedding can run alongside local recall. If it times out, generation can use the local candidates.
 
 #### 4.4 Incremental indexing, consolidation and forgetting
 
@@ -283,6 +302,8 @@ Messages are chunked in order, with at most 6 per chunk and boundaries around 30
 Consolidation requires new records and 45 seconds of idle time, with at least five minutes between attempts. Results must link to real sources; model guesses cannot become user facts. Relationship updates have one live, reviewed delivery writer, so background consolidation does not add affection again.
 
 Forgetting uses tombstones to prevent replay from recreating the same fact, removes related vectors and masks forgotten passages during recall. It stops use of that memory; **it does not physically erase the original WeChat database, every journal or existing backups**. Source-data deletion requires a separately defined cleanup scope.
+
+Facts track validity, importance and strength separately. Independent evidence from actual conversations can reinforce a memory. Events keep the same ID across rescheduling and cancellation. A cross-event summary cites its source events and expires when their versions change. Recall rechecks sources before injecting a bounded selection into the current thread. [Database and lifecycle](docs/DATABASE.en.md)
 
 Source: [memory-fact-store.ts](src/memory-fact-store.ts), [memory-context.ts](src/memory-context.ts), [semantic-memory.ts](src/semantic-memory.ts), [memory-recall.ts](src/memory-recall.ts), [consolidation.ts](src/consolidation.ts).
 
@@ -344,6 +365,7 @@ End-to-end latency consists of `intake/batching + context preparation + generati
 | Memory budgets, caching and fallback | Small fact/note selections, query-vector cache, short timeout and lexical fallback; no model reranker |
 | Existing local media first | Local search, matching and ledgers; existing assets can avoid image generation |
 | Asynchronous consolidation, indexing, life and generation | Move eligible work off the foreground path using new-content and idle conditions |
+| Ordinary text delivery | Focus the editor and paste in one desktop-control call. The target, draft and server receipt are still checked. |
 | Local OCR and bounded recovery | Routine GUI checks stay local; visual models run only for eligible faults |
 | OCR crops and caches | Changed-region recognition for native mentions, narrow title/send-button regions, pixel/dimension/base-frame caches and reusable idle safety checks |
 
@@ -354,14 +376,14 @@ Fast is a configurable service tier; its latency benefit depends on the endpoint
 1. **Measure per-stage p50/p95 first.** Track queueing, generation, tools, review, UI and receipts separately for text, images, speech and revision.
 2. **Evaluate batching windows by scenario.** Retain batching for consecutive messages and test shorter waits for complete short input, measuring stale replies as well as speed.
 3. **Measure existing OCR optimizations.** Compare cache hits, local crops, full safety checks and cold starts before removing more work; retain final identity, mention and receipt checks.
-4. **Break down memory retrieval.** Measure preparation, query Embedding, local search and context assembly before changing retrieval or maintenance paths.
+4. **Compare memory latency by stage.** Use the local, embedding and vector-search timings already recorded to identify what contributes to slow turns.
 5. **Tune context under quality constraints.** Replay history to measure recall and false memories before changing chunks, candidate counts or prompts. Keep review and identity checks.
 
 These are proposals for validation, not completed features. Reducing repeated requests and wasted work takes priority over more quota or hardware.
 
 ### 7. Recovery, takeover and operating boundaries
 
-Systemd restarts processes; durable cursors, tasks, queues and receipts restore progress. Known delivery continues from the next step; unknown delivery stays held for inspection. Account verification and logout require a human, without automated verification, relogin or appeal clicks.
+Systemd restarts workers and the durable queues resume. If an image was clicked, the target still matches, the editor cleared and the database returned no matching receipt, that image stays pending while later messages can proceed. The worker can reconcile a late receipt read-only for ten minutes. Other uncertain deliveries retain the send hold. A configured login recovery can try the remembered account and request human confirmation when required.
 
 Interactive browser access holds the shared UI lock and blocks concurrent automated UI operations. Disconnecting releases the lock but does not clear an existing safety hold or uncertain send. Read-only intake, visible-client sending and local OCR are implementation choices, not guarantees against platform account restrictions.
 
@@ -389,6 +411,6 @@ Evaluate persona consistency, evidence behind facts, privacy scope, media releva
 
 Evolved from [DrDavidDa/WeChatCodex](https://github.com/DrDavidDa/WeChatCodex), retaining its author attribution and [MIT License](LICENSE). The reader integration uses [ChisBread/wechat-ai](https://github.com/ChisBread/wechat-ai); see [UPSTREAM.txt](desktop/db-worker/UPSTREAM.txt). Optional fishing knowledge retains its [source and license](third_party/bigfish/SOURCE.md). Deployers provide appropriately licensed character assets and model services; the source-code license does not grant rights to private media or third-party services.
 
-## Current limits and planned memory work
+## Roadmap
 
-V1.1.0 retains the current SQLite + FTS5 + sqlite-vec implementation. Separate importance/strength/validity, cross-day event alignment, selective forgetting and cross-event summary redesign are plans, not shipped capabilities. Proactive contact is opt-in and remains an experimental first version; see [release notes](docs/CHANGELOG.en.md).
+The supported deployment uses Linux. A Windows GUI integrating the WeChat view, memory store, interchangeable model providers and one live API address is in the backlog. [Windows roadmap](docs/ROADMAP.en.md)

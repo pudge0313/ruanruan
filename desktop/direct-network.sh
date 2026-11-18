@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 # Only this desktop's fixed subnet is affected. Model/service traffic is unchanged.
-subnet=10.203.77.0/24
+subnet="${WCB_WECHAT_SUBNET:?Set WCB_WECHAT_SUBNET to the same subnet as Compose}"
 bridge=br-rr-wechat
 physical=$(ip -4 -j route show default table main | python3 -c 'import json,sys; r=json.load(sys.stdin); print(next(x["dev"] for x in r if x.get("gateway")))')
 case "$physical" in Meta|tun*|tap*|wg*|tailscale*|vpn*) echo 'No physical default route available' >&2; exit 1;; esac
@@ -10,7 +10,7 @@ add_rule() {
   local priority=$1
   shift
   if ip -4 rule show priority "$priority" | grep -q .; then
-    ip -4 rule show priority "$priority" | grep -q 'from 10.203.77.0/24' || { echo "Routing priority $priority is occupied" >&2; exit 1; }
+    ip -4 rule show priority "$priority" | grep -Fq -- "from $subnet " || { echo "Routing priority $priority is occupied" >&2; exit 1; }
   else
     ip -4 rule add priority "$priority" from "$subnet" "$@"
   fi

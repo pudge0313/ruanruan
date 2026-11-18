@@ -31,8 +31,8 @@ class TransportTests(unittest.TestCase):
         inspection.start();self.addCleanup(inspection.stop)
 
     def test_failed_mention_records_actual_ocr_scores_and_roster_before_cleanup(self):
-        member={'username':'ling','name':'🌸玲~'}
-        observed=[{'text':'玲~','score':.77,'box':[[20,20],[100,20],[100,40],[20,40]]},
+        member={'username':'ling','name':'🌸丁~'}
+        observed=[{'text':'丁~','score':.77,'box':[[20,20],[100,20],[100,40],[20,40]]},
                   {'text':'其他候选','score':.72,'box':[[20,60],[100,60],[100,80],[20,80]]}]
         reader=type('Reader',(),{'call':lambda *_:{'items':observed}})()
         with tempfile.TemporaryDirectory() as directory,patch.object(driver,'EXCHANGE',Path(directory)),\
@@ -45,7 +45,7 @@ class TransportTests(unittest.TestCase):
             evidence=recovery.call_args.kwargs['observations']
             self.assertEqual(evidence['ocrItems'],observed)
             self.assertEqual(evidence['members'],[member])
-            self.assertEqual(evidence['renderNames'],['🌸玲~'])
+            self.assertEqual(evidence['renderNames'],['🌸丁~'])
             self.assertTrue(evidence['beforeScreenshot'].endswith('mention-before-lease.png'))
             self.assertFalse(list(Path(directory).glob('mention-before-*.png')))
     def test_success_receipt_uses_database_proof_without_screenshot_or_invented_visual_evidence(self):
@@ -101,11 +101,11 @@ class TransportTests(unittest.TestCase):
             with self.assertRaises(driver.DesktopSecurityError):driver.deliver(None,{'uiLabel':'群'},{'id':'d','leaseId':'l','kind':'text','text':'hello'})
             control.assert_not_called();driver.review_failure.assert_not_called()
     def test_decorative_nickname_ocr_requires_a_unique_member_and_exact_native_chip(self):
-        name='wangyh8216ᯤ⁶ᴳ';member={'username':'wang','name':name,'mentionNames':[name]}
-        item={'text':'wangyh8216=6G','score':.95,'box':[[20,20],[100,20],[100,40],[20,40]]}
+        name='demox12345ᯤ⁶ᴳ';member={'username':'wang','name':name,'mentionNames':[name]}
+        item={'text':'demox12345=6G','score':.95,'box':[[20,20],[100,20],[100,40],[20,40]]}
         reader=type('Reader',(),{'call':lambda *_:{'items':[item]}})()
         cases=[([member],'@'+name+'\u2005',True),([member],'@someoneelse\u2005',False),
-            ([member,{'username':'other','name':'wangyh8216=6G'}],'@'+name+'\u2005',True),
+            ([member,{'username':'other','name':'demox12345=6G'}],'@'+name+'\u2005',True),
             (None,'@'+name+'\u2005',False)]
         for members,copied,accepted in cases:
             with self.subTest(members=members,copied=copied),tempfile.TemporaryDirectory() as directory,\
@@ -120,10 +120,10 @@ class TransportTests(unittest.TestCase):
         self.assertNotEqual(driver.mention_key('Alice'),driver.mention_key('Alice2'))
 
     def test_incomplete_decorative_suffix_can_locate_only_one_member_and_one_popup_row(self):
-        name='wangyh8216ᯤ⁶ᴳ';member={'username':'wang','name':name}
-        item={'text':'wangyh8216=6','score':.95,'box':[[20,20],[100,20],[100,40],[20,40]]}
+        name='demox12345ᯤ⁶ᴳ';member={'username':'wang','name':name}
+        item={'text':'demox12345=6','score':.95,'box':[[20,20],[100,20],[100,40],[20,40]]}
         for members,items,accepted in [([member],[item],True),
-            ([member,{'username':'other','name':'wangyh82160'}],[item],True),([member],[item,item],False)]:
+            ([member,{'username':'other','name':'demox123450'}],[item],True),([member],[item,item],False)]:
             with self.subTest(members=members,items=items),tempfile.TemporaryDirectory() as directory,\
                  patch.object(driver,'EXCHANGE',Path(directory)),patch.object(driver.time,'sleep'),\
                  patch.object(driver,'control',side_effect=lambda action,args:{'text':'@'+name+'\u2005'} if action in ('read_composer','append_composer') else {'screenshot':'screen'}) as control:
@@ -165,15 +165,15 @@ class TransportTests(unittest.TestCase):
                 self.assertEqual(sum(step['action']=='click' for step in steps),2,'Only baseline dismissal and editor focus are allowed')
 
     def test_short_mixed_script_popup_keeps_stable_identity_when_ocr_omits_one_latin_character(self):
-        member={'username':'citysky9420','name':'小J'}
+        member={'username':'fixture-user7','name':'小Q'}
         # Captured from the saved recovery screenshot, without another UI action.
         item={'text':'小','score':.9999234676361084,'box':[[248,393],[275,393],[275,411],[248,411]]}
         self.assertTrue(driver.mention_candidate([item],member,[member])['requiresChipCheck'])
         roster=[member,{'username':'other','name':'小潘'},{'username':'third','name':'小西师傅'}]
         self.assertTrue(driver.mention_candidate([item],member,roster)['requiresChipCheck'])
         for roster,items in [
-            ([member,{'username':'other','name':'小J'}],[{**item,'text':'小J'}]),
-            ([member,{'username':'other','name':'小J'}],[item]),
+            ([member,{'username':'other','name':'小Q'}],[{**item,'text':'小Q'}]),
+            ([member,{'username':'other','name':'小Q'}],[item]),
             ([member],[item,item]),
         ]:
             with self.subTest(roster=roster,items=items),self.assertRaisesRegex(RuntimeError,'missing or ambiguous'):
@@ -182,10 +182,10 @@ class TransportTests(unittest.TestCase):
             self.assertTrue(driver.mention_candidate([observed],member,[member])['exactNativeName'])
 
     def test_short_name_ocr_fallback_still_requires_the_complete_selected_native_chip(self):
-        member={'username':'citysky9420','name':'小J'}
+        member={'username':'fixture-user7','name':'小Q'}
         item={'text':'小','score':.9999,'box':[[248,393],[275,393],[275,411],[248,411]]}
         roster=[member,{'username':'other','name':'小潘'},{'username':'third','name':'小西师傅'}]
-        for copied,accepted in [('@小J\u2005',True),('@小\u2005',False),('@小潘\u2005',False),('@小潘\u2005手工修改',False)]:
+        for copied,accepted in [('@小Q\u2005',True),('@小\u2005',False),('@小潘\u2005',False),('@小潘\u2005手工修改',False)]:
             with self.subTest(copied=copied),tempfile.TemporaryDirectory() as directory,\
                  patch.object(driver,'EXCHANGE',Path(directory)),patch.object(driver.time,'sleep'),\
                  patch.object(driver,'control',side_effect=lambda action,args:{'text':copied} if action=='read_composer' else {'screenshot':'screen'}):
@@ -201,11 +201,11 @@ class TransportTests(unittest.TestCase):
 
     def test_unreadable_unicode_rows_require_exact_native_chip_and_unique_full_name(self):
         separator=chr(0x2005)
-        names=['🌸玲~','🚬ঞৣঁ᭄俗人💰爱财ঞৣ᭄','👩🏽‍💻','𝓐𝓵𝓲𝓬𝓮⁶ᴳ','Á小鱼','💫⭐️']
+        names=['🌸丁~','🚬ঞৣঁ᭄俗人💰爱财ঞৣ᭄','👩🏽‍💻','𝓐𝓵𝓲𝓬𝓮⁶ᴳ','Á小鱼','💫⭐️']
         box=[[20,20],[100,20],[100,40],[20,40]]
         for name in names:
             member={'username':'target','name':name}
-            roster=[member,{'username':'other','name':'🍁玲~' if name=='🌸玲~' else '其他人'}]
+            roster=[member,{'username':'other','name':'🍁丁~' if name=='🌸丁~' else '其他人'}]
             cases=[(separator+'@'+name+separator,True),('@'+name,False),('@'+name+'    ',False),
                    ('@'+name+separator+'手工修改',False),('@'+roster[1]['name']+separator,False)]
             for copied,accepted in cases:
@@ -224,11 +224,11 @@ class TransportTests(unittest.TestCase):
                     self.assertFalse(any(c.args[0]=='key' and c.args[1]['key']=='Return' for c in control.call_args_list))
 
     def test_raw_native_name_can_distinguish_symbols_but_duplicate_full_names_cannot(self):
-        member={'username':'target','name':'🌸玲~'}
-        item={'text':'玲','score':.01,'box':[[20,20],[100,20],[100,40],[20,40]]}
-        self.assertTrue(driver.mention_candidate([item],member,[member,{'username':'other','name':'🍁玲~'}])['exactNativeName'])
-        for roster,items in [([member,{'username':'other','name':'🌸玲~'}],[item]),
-                ([member,{'username':'other','name':'别的名字','mentionNames':['🌸玲~']}],[item]),
+        member={'username':'target','name':'🌸丁~'}
+        item={'text':'丁','score':.01,'box':[[20,20],[100,20],[100,40],[20,40]]}
+        self.assertTrue(driver.mention_candidate([item],member,[member,{'username':'other','name':'🍁丁~'}])['exactNativeName'])
+        for roster,items in [([member,{'username':'other','name':'🌸丁~'}],[item]),
+                ([member,{'username':'other','name':'别的名字','mentionNames':['🌸丁~']}],[item]),
                 ([member],[item,item]),([member],[]),([member],[{**item,'box':[[0,0]]*4}])]:
             with self.subTest(roster=roster,items=items),self.assertRaises(RuntimeError):
                 driver.mention_candidate(items,member,roster)
@@ -366,24 +366,24 @@ class TransportTests(unittest.TestCase):
             control.assert_not_called();view.assert_not_called()
 
     def test_group_title_ocr_omissions_and_search_ellipsis_require_one_known_room(self):
-        label='漫步者-徐、🌸玲~'
+        label='测试员-乙、🌸丁~'
         target={'kind':'group','username':'room@chatroom','uiLabel':label}
         with tempfile.TemporaryDirectory() as directory:
             config=Path(directory)/'bridge.json'
             config.write_text(json.dumps({'contacts':[target]}))
             with patch.object(driver,'BRIDGE_CONFIG',config):
-                self.assertTrue(driver.conversation_label_matches('漫步者-徐、玲~(3)',target))
-                self.assertTrue(driver.conversation_label_matches('漫步者-徐、…',target,search=True))
-                self.assertFalse(driver.conversation_label_matches('漫步者-徐、…',target))
-                self.assertFalse(driver.conversation_label_matches('漫步者-徐、其他人',target,search=True))
-                config.write_text(json.dumps({'contacts':[target,{**target,'username':'other@chatroom','uiLabel':'漫步者-徐、🍁玲~'}]}))
-                self.assertFalse(driver.conversation_label_matches('漫步者-徐、玲~(3)',target))
-                self.assertFalse(driver.conversation_label_matches('漫步者-徐、…',target,search=True))
+                self.assertTrue(driver.conversation_label_matches('测试员-乙、丁~(3)',target))
+                self.assertTrue(driver.conversation_label_matches('测试员-乙、…',target,search=True))
+                self.assertFalse(driver.conversation_label_matches('测试员-乙、…',target))
+                self.assertFalse(driver.conversation_label_matches('测试员-乙、其他人',target,search=True))
+                config.write_text(json.dumps({'contacts':[target,{**target,'username':'other@chatroom','uiLabel':'测试员-乙、🍁丁~'}]}))
+                self.assertFalse(driver.conversation_label_matches('测试员-乙、丁~(3)',target))
+                self.assertFalse(driver.conversation_label_matches('测试员-乙、…',target,search=True))
 
     def test_unnamed_group_search_opens_unique_truncated_local_result_then_checks_full_title(self):
         def item(text,y):return {'text':text,'score':.99,'box':[[20,y],[280,y],[280,y+20],[20,y+20]]}
-        target={'kind':'group','username':'room@chatroom','uiLabel':'漫步者-徐、🌸玲~'}
-        reader=type('Reader',(),{'call':lambda *_:{'items':[item('搜索网络结果',0),item(target['uiLabel'],40),item('群聊',100),item('漫步者-徐、…',140)]}})()
+        target={'kind':'group','username':'room@chatroom','uiLabel':'测试员-乙、🌸丁~'}
+        reader=type('Reader',(),{'call':lambda *_:{'items':[item('搜索网络结果',0),item(target['uiLabel'],40),item('群聊',100),item('测试员-乙、…',140)]}})()
         screen={'ownerVisible':False,'geometry':{'X':72,'Y':64,'WIDTH':880,'HEIGHT':640}}
         with tempfile.TemporaryDirectory() as directory:
             config=Path(directory)/'bridge.json';config.write_text(json.dumps({'contacts':[target]}))
@@ -489,15 +489,15 @@ class IndependentReceiverTests(unittest.TestCase):
 
 class GroupDraftRegressionTests(unittest.TestCase):
     def test_ellipsized_chinese_picker_label_requires_unique_identity_and_full_native_chip(self):
-        name='漫步者-飞利浦-联想-惠普影音-徐'
+        name='测试员-蓝水笔-练习-纸夹样本-乙'
         member={'username':'target','name':name}
         box=[[20,20],[180,20],[180,40],[20,40]]
         for label,members,copied,accepted in [
-            ('漫步者-飞利浦-联...',[member],'@'+name+'\u2005',True),
-            ('漫步者-飞利浦-联…',[member],'@'+name+'\u2005',True),
-            ('漫步者-飞利浦-联...',[member,{'username':'other','name':'漫步者-飞利浦-联想-另一个人'}],'@'+name+'\u2005',True),
-            ('漫步者-飞利浦-联...',[member],'@另一个人\u2005',False),
-            ('漫步者-飞利浦-联',[member],'@'+name+'\u2005',True),
+            ('测试员-蓝水笔-练...',[member],'@'+name+'\u2005',True),
+            ('测试员-蓝水笔-练…',[member],'@'+name+'\u2005',True),
+            ('测试员-蓝水笔-练...',[member,{'username':'other','name':'测试员-蓝水笔-练习-另一个人'}],'@'+name+'\u2005',True),
+            ('测试员-蓝水笔-练...',[member],'@另一个人\u2005',False),
+            ('测试员-蓝水笔-练',[member],'@'+name+'\u2005',True),
             ('漫步...',[member],'@'+name+'\u2005',True),
         ]:
             with self.subTest(label=label,members=members,copied=copied),tempfile.TemporaryDirectory() as directory,\
@@ -561,16 +561,16 @@ class GroupDraftRegressionTests(unittest.TestCase):
         screen={'ownerVisible':True,'geometry':{'X':72,'Y':64,'WIDTH':880,'HEIGHT':640},'sendButtons':[(907,673)]}
         requested={'username':'alice','name':'Old long name'}
         for username,accepted in [('alice',True),('bob',False)]:
-            mention={'username':username,'name':'小J'};roster=[mention]
+            mention={'username':username,'name':'小Q'};roster=[mention]
             class Reader:
                 def call(self,method,*_):
-                    if method=='prepare':return {'mention':mention,'mentionNames':['小J'],'mentionMembers':roster}
+                    if method=='prepare':return {'mention':mention,'mentionNames':['小Q'],'mentionMembers':roster}
                     if method=='verify':return {'database':{'serverId':'123'}}
                     return {'enabled':True}
             with self.subTest(username=username),patch.object(driver,'ensure_owner',return_value=screen),\
                  patch.object(driver,'compose_is_empty',return_value=True),patch.object(driver,'view',return_value=screen),\
                  patch.object(driver,'select_mention') as select,patch.object(driver,'bridge_call',return_value={}),\
-                 patch.object(driver,'control',side_effect=lambda action,args:{'text':'@小J\u2005hello'} if action=='append_composer' else {'screenshot':'screen'}) as control:
+                 patch.object(driver,'control',side_effect=lambda action,args:{'text':'@小Q\u2005hello'} if action=='append_composer' else {'screenshot':'screen'}) as control:
                 self.assertEqual(driver.deliver(Reader(),{'uiLabel':'群','kind':'group'},
                     {'id':'d','leaseId':'l','kind':'text','text':'hello','mention':requested}),accepted)
                 if accepted:
@@ -651,7 +651,7 @@ class ClipboardRegressionTests(unittest.TestCase):
         source=next(node.value.value for node in ast.walk(tree) if isinstance(node,ast.Assign)
             and isinstance(node.value,ast.Constant) and isinstance(node.value.value,str)
             and "sentinel='ruanruan-composer-'" in node.value.value)
-        state={'composer':composer,'clipboard':clipboard,'owner':None}
+        state={'composer':composer,'clipboard':clipboard,'owner':None,'focused':not args.get('focus')}
         class Owner:
             def __init__(self,*_,**__):
                 previous=state['owner']
@@ -662,6 +662,11 @@ class ClipboardRegressionTests(unittest.TestCase):
             def terminate(self):self.alive=False
             def wait(self,**_):return 0
         def run(command,**_):
+            if command[1]=='mousemove':
+                self.assertEqual(command[3:5],list(map(str,args['focus'])))
+                state['focused']=True
+                return
+            self.assertTrue(state['focused'])
             for key in command[3:]:
                 if key=='ctrl+c' and state['composer']:
                     state['clipboard']=state['composer'];state['owner'].alive=False
@@ -692,6 +697,10 @@ class ClipboardRegressionTests(unittest.TestCase):
     def test_paste_owner_finishes_before_sentinel_copy_owner_is_created(self):
         result,text=self.execute_composer('append_composer','@Alice\u2005','old clipboard',text='你好')
         self.assertEqual(result,{'text':'@Alice\u2005你好'});self.assertEqual(text,'@Alice\u2005你好')
+
+    def test_plain_text_composer_focuses_before_paste_and_reads_text_back(self):
+        result,text=self.execute_composer('append_composer','','old clipboard',text='你好',focus=[340,525])
+        self.assertEqual(result,{'text':'你好'});self.assertEqual(text,'你好')
 
 
 if __name__=='__main__':unittest.main()

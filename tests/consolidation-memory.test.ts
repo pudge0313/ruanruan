@@ -60,22 +60,25 @@ test('explicit historical backfill uses a durable separate cursor and preserves 
   assert.equal(pendingConsolidation(account, 'owner'), undefined);
 });
 
-test('startup backfill is idempotent and new live messages take priority over archive pages', () => {
+test('startup avoids full historical replay, while explicit bounded backfill gives new live messages priority', () => {
   const account = 'backfill-live-priority', journal = createConversationStore(account, 'owner');
   for (let i = 0; i < 50; i++) journal.record('in', { message_id: `old${i}`, item_list: [{ type: 1, text_item: { text: `旧事实${i}` } }] }, t1 + i, undefined, 'companion');
-  assert.equal(ensureConsolidationBackfill(account, 'owner').target, 18);
+  assert.equal(ensureConsolidationBackfill(account, 'owner').target, 0);
   const live = pendingConsolidation(account, 'owner')!;
   assert.equal(live.after, 18); assert.equal(live.backfill, undefined);
   commitConsolidation(account, live, emptyReply);
-  assert.equal(ensureConsolidationBackfill(account, 'owner').target, 18);
-  assert.equal(pendingConsolidation(account, 'owner')!.backfill?.target, 18);
+  assert.equal(pendingConsolidation(account, 'owner'), undefined);
+  startConsolidationBackfill(account, 'owner');
   journal.record('in', { message_id: 'fresh', item_list: [{ type: 1, text_item: { text: '刚发的新消息' } }] }, Date.now(), undefined, 'companion');
   const fresh = pendingConsolidation(account, 'owner')!;
   assert.equal(fresh.after, 50); assert.equal(fresh.backfill, undefined);
   commitConsolidation(account, fresh, emptyReply);
   const historical = pendingConsolidation(account, 'owner')!;
-  assert.equal(historical.after, 0); assert.equal(historical.through, 18);
+  assert.equal(historical.after, 0); assert.equal(historical.through, 32);
   commitConsolidation(account, historical, emptyReply);
+  const tail = pendingConsolidation(account, 'owner')!;
+  assert.equal(tail.after, 32); assert.equal(tail.through, 50);
+  commitConsolidation(account, tail, emptyReply);
   assert.equal(ensureConsolidationBackfill(account, 'owner').active, false);
   assert.equal(pendingConsolidation(account, 'owner'), undefined);
 });

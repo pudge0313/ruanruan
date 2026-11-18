@@ -2,7 +2,7 @@
 
 [简体中文](DATABASE.md) | **English**
 
-V1.1.0 ships schema, migration and initialization code, not SQLite/SQLCipher binaries, including pre-created empty files. Modules create their own local tables when first used. This keeps the schema aligned with the application without importing another installation's history.
+V1.2.0 ships schema, migration and initialization code, not SQLite/SQLCipher binaries, including pre-created empty files. Modules create their own local tables when first used. This keeps the schema aligned with the application without importing another installation's history.
 
 ## Ownership
 
@@ -17,6 +17,8 @@ Application databases belong to the current deployment. The default app director
 | identities.sqlite3 | Platform identities and names | [identity.ts](../src/identity.ts) |
 | conversations/*.sqlite3 | Actual messages, sources and thread progress | [conversation.ts](../src/conversation.ts) |
 | memory-facts.sqlite3 per memory scope | Facts, sources, validity, corrections and tombstones | [memory-fact-store.ts](../src/memory-fact-store.ts) |
+| memory-events.sqlite3 | Versioned events, source links and cross-event summaries | [memory-events.ts](../src/memory-events.ts) |
+| consolidation-retries.sqlite3 | Limited retries for individual extraction failures | [consolidation-retry.ts](../src/consolidation-retry.ts) |
 | continuity.sqlite3 / consolidation.sqlite3 | Short-term state and consolidation progress | [continuity.ts](../src/continuity.ts), [consolidation.ts](../src/consolidation.ts) |
 | semantic-*.sqlite3 | Documents, FTS5, embedding profiles, vectors and query cache | [semantic-memory.ts](../src/semantic-memory.ts) |
 | character-life/life.sqlite3 | Activities, events, plans and dreams | [character-life.ts](../src/character-life.ts) |
@@ -38,7 +40,7 @@ Empty state means no imported runtime records. Schema metadata and fictional lif
 
 Back up private state before updating source and build artifacts. Preserve identities, conversations, intake cursors, uncertain sends and forgetting tombstones. Do not replace existing data with an empty database or repeat first-time activation as a restart procedure.
 
-The proposed cross-day event, decay and cross-event summary redesign is not part of V1.1.0. This release does not perform a full-history model re-extraction.
+The additive migration stores importance and strength in a fact lifecycle table. Strength decays with time and independent evidence can reinforce it. Rescheduling and cancellation advance an existing event version. Summaries cite source revisions. A changed or forgotten source invalidates the old summary. New events accumulate during background consolidation, and the upgrade does not replay the entire chat archive.
 
 ## Publication boundary
 

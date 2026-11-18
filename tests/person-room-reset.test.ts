@@ -11,7 +11,7 @@ test.after(()=>rmSync(root,{recursive:true,force:true}));
 
 test('person reset hides old disputes and delayed @ requests while preserving archive and others',()=>{
   const rooms=createRoomStore(root),roomId='test@chatroom';
-  const old={id:'old',roomId,roomName:'群',actorId:'xiaoj',actorName:'小J',self:false,at:100,text:'旧争论',kind:'text'};
+  const old={id:'old',roomId,roomName:'群',actorId:'xiaoj',actorName:'小Q',self:false,at:100,text:'旧争论',kind:'text'};
   rooms.record(old);rooms.consider(old,false,100);
   rooms.record({...old,id:'other',actorId:'friend',actorName:'朋友',text:'其他成员原话'});
   rooms.record({...old,id:'reply',actorId:'self',self:true,text:'旧答复',mentions:['xiaoj']});

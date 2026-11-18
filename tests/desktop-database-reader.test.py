@@ -280,18 +280,18 @@ class ReaderTests(unittest.TestCase):
             self.assertEqual(r.action.at_user_name,'Alice')
             self.assertEqual(r.action.content,'hi')
             self.assertEqual(r.prepare({**delivery,'mention':{'username':'alice','name':'Old name'}})['mention'],delivery['mention'])
-            r.routes['alice']['members'][0]={'username':'alice','name':'小J','mentionNames':['小J','Alice']}
+            r.routes['alice']['members'][0]={'username':'alice','name':'小Q','mentionNames':['小Q','Alice']}
             prepared=r.prepare(delivery)
-            self.assertEqual(prepared['mention'],{'username':'alice','name':'小J'})
-            self.assertEqual(prepared['mentionNames'],['小J','Alice'])
+            self.assertEqual(prepared['mention'],{'username':'alice','name':'小Q'})
+            self.assertEqual(prepared['mentionNames'],['小Q','Alice'])
             self.assertEqual(r.action.at_user_username,'alice')
-            self.assertEqual(r.action.at_user_name,'小J')
+            self.assertEqual(r.action.at_user_name,'小Q')
             r.refresh_routes.assert_called_with(force=True)
             with self.assertRaisesRegex(RuntimeError,'@ member'):
-                r.prepare({**delivery,'mention':{'username':'missing','name':'小J'}})
+                r.prepare({**delivery,'mention':{'username':'missing','name':'小Q'}})
             # Same display name remains two identities. Return the current
             # roster so the native picker can refuse an ambiguous visible row.
-            r.routes['alice']['members'].append({'username':'bob','name':'小J'})
+            r.routes['alice']['members'].append({'username':'bob','name':'小Q'})
             self.assertEqual(len(r.prepare(delivery)['mentionMembers']),2)
             r.routes['alice']['members'].append({'username':'alice','name':'duplicate record'})
             with self.assertRaisesRegex(RuntimeError,'ambiguous'):r.prepare(delivery)
@@ -449,16 +449,16 @@ class ReaderTests(unittest.TestCase):
         r=reader_module.Reader()
         group=types.SimpleNamespace(username='new@chatroom',display_name='new@chatroom',is_chatroom=True)
         people={name:types.SimpleNamespace(display_name=label) for name,label in
-                [('alice','漫步者-徐'),('ling','🌸玲~'),('self','阮阮')]}
+                [('alice','测试员-乙'),('ling','🌸丁~'),('self','阮阮')]}
         room=types.SimpleNamespace(parsed_member_list=['alice','ling','self'])
         r.db=types.SimpleNamespace(user_info=types.SimpleNamespace(account='self'),_chat_rooms={group.username:room},
             get_contact_in_room=lambda room,username:people.get(username))
         route=r.route(group)
-        self.assertEqual(route['uiLabel'],'漫步者-徐、🌸玲~')
+        self.assertEqual(route['uiLabel'],'测试员-乙、🌸丁~')
         self.assertEqual(route['username'],'new@chatroom')
         self.assertEqual([m['username'] for m in route['members']],['alice','ling','self'])
-        people['alice'].display_name='小J'
-        self.assertEqual(r.conversation_label(group),'小J、🌸玲~')
+        people['alice'].display_name='小Q'
+        self.assertEqual(r.conversation_label(group),'小Q、🌸丁~')
         group.display_name='新群名'
         self.assertEqual(r.conversation_label(group),'新群名')
 

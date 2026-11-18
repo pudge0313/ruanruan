@@ -1,0 +1,11 @@
+[Unit]
+Description=Clean old stopped Ruanruan desktop workers
+
+[Service]
+Type=oneshot
+WorkingDirectory=/PATH/TO/ruanruan
+ExecStart=/usr/bin/python3 desktop/cleanup_containers.py --apply
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=2min
+NoNewPrivileges=true

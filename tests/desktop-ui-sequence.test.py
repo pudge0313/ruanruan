@@ -19,7 +19,7 @@ class SequenceTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory(); self.addCleanup(folder.cleanup)
         root = Path(folder.name)
         self.delivery = {'kind': 'text', 'text': '你好', 'uiLabel': '群',
-                         'mention': {'name': '小J'}, 'leaseUntil': 10000}
+                         'mention': {'name': '小Q'}, 'leaseUntil': 10000}
         for name, value in [('DATA', root), ('EXCHANGE', root / 'exchange'),
                             ('BRIDGE_CONFIG', root / 'bridge.json'), ('OPERATOR_MODE', False)]:
             context = patch.object(gui, name, value); context.start(); self.addCleanup(context.stop)
@@ -49,7 +49,7 @@ class SequenceTests(unittest.TestCase):
 
     def test_validated_batch_uses_one_invocation_and_unreviewed_or_send_keys_do_not_execute(self):
         steps = [{'action': 'click', 'x': 400, 'y': 500}, {'action': 'key', 'key': 'at'},
-                 {'action': 'paste_text', 'text': '小J'}, {'action': 'screenshot', 'name': 'desktop.png'}]
+                 {'action': 'paste_text', 'text': '小Q'}, {'action': 'screenshot', 'name': 'desktop.png'}]
         with patch.object(gui, 'run', return_value=b'{"screenshotMs":12}') as run:
             self.assertEqual(gui.control('sequence', {'leaseId': 'lease', 'steps': steps}), {'screenshotMs': 12})
             run.assert_called_once()
@@ -105,7 +105,7 @@ class SequenceTests(unittest.TestCase):
 
     def test_snapshot_order_and_abort_after_paste_failure_or_expiry(self):
         steps = [{'action': 'screenshot', 'name': 'mention-before-lease.png'},
-                 {'action': 'key', 'key': 'at'}, {'action': 'paste_text', 'text': '小J'},
+                 {'action': 'key', 'key': 'at'}, {'action': 'paste_text', 'text': '小Q'},
                  {'action': 'screenshot', 'name': 'desktop.png'}]
         events, error = self.execute(steps)
         self.assertIsNone(error)

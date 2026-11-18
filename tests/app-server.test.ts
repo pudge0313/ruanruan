@@ -335,6 +335,43 @@ test('abort interrupts the exact active turn, waits for settlement and never sta
   assert.equal(starts, 1); assert.equal(interrupts, 1);
 });
 
+test('an idle work turn is interrupted while an active command has a longer progress window', async t => {
+  for (const activeCommand of [false, true]) {
+    let interrupts = 0;
+    const ids = { threadId: 'work-thread', turnId: 'work-turn' };
+    const path = await fixture(t, (value, send) => {
+      if (value.method === 'initialize') {
+        assert.equal(value.params.clientInfo.name, 'wechat_codex_bounded');
+        response(send, value, {});
+      }
+      if (value.method === 'thread/start') response(send, value, { thread: { id: ids.threadId } });
+      if (value.method === 'turn/start') {
+        response(send, value, { turn: { id: ids.turnId } });
+        notification(send, 'turn/started', { ...ids, turn: { id: ids.turnId } });
+        if (activeCommand) {
+          const item = { type: 'commandExecution', id: 'cmd' };
+          notification(send, 'item/started', { ...ids, item });
+          setTimeout(() => {
+            notification(send, 'item/completed', { ...ids, item: { ...item, exitCode: 0 } });
+            notification(send, 'turn/completed', { ...ids, turn: { id: ids.turnId, status: 'completed' } });
+          }, 150);
+        }
+      }
+      if (value.method === 'turn/interrupt') {
+        interrupts++;
+        assert.deepEqual(value.params, ids);
+        response(send, value, {});
+        notification(send, 'turn/completed', { ...ids, turn: { id: ids.turnId, status: 'interrupted' } });
+      }
+    });
+    const result = await runAppServerCodex({ prompt: '任务', cwd: '/tmp', mode: 'workspace', profile: 'work', idleTimeoutMs: 100 }, path);
+    assert.equal(interrupts, activeCommand ? 0 : 1);
+    assert.equal(result.stalled, activeCommand ? undefined : true);
+    if (activeCommand) assert.equal(result.error, undefined);
+    else assert.match(result.error!, /长时间没有进展/);
+  }
+});
+
 test('disconnect and an already-active thread never replay user input', async t => {
   for (const active of [false, true]) {
     let starts = 0;

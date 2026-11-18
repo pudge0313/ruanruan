@@ -43,7 +43,8 @@ flowchart TD
     UI --> SEND["通过客户端发送一次"]
     SEND --> RECEIPT{"新增外发记录：目标、正文/附件、原生 @、服务器 ID 匹配？"}
     RECEIPT -->|"是"| DONE["保存 sent 回执与实际交付记录"]
-    RECEIPT -->|"未确认"| HOLD["暂停发送，保留现场并核对；不自动重发"]
+    RECEIPT -->|图片已核对目标且编辑区清空，回执未匹配| PEND["该图单独待核，后续消息继续"]
+    RECEIPT -->|其他不确定交付| HOLD["暂停发送，等待核查"]
 
     classDef remote fill:#f3e8ff,stroke:#7e22ce,color:#3b0764,stroke-width:2px;
     classDef local fill:#eff6ff,stroke:#2563eb,color:#172554;
@@ -114,9 +115,9 @@ flowchart LR
 | 角色 | model | reasoningEffort | serviceTier |
 | --- | --- | --- | --- |
 | participation（接话判断，API） | `gpt-5.6-luna` | `none` | `default` |
-| generation | `gpt-6-sol` | `low` | `default` |
-| review | `gpt-6-sol` | `low` | `default` |
-| repair（正文修稿） | `gpt-6.1-sol` | `medium` | `default` |
+| generation | `gpt-6-luna` | `none` | `fast` |
+| review | `gpt-6-luna` | `none` | `fast` |
+| repair（正文修稿） | `gpt-6-luna` | `none` | `fast` |
 
 后台生活、记忆、ASR、embedding、生图和自动修代码使用各自配置；不应把所有远程请求归到同一凭据或账单。用量以实际供应方返回的 token、缓存 token 和原始 usage 为准，缺失用量标记未知，没有价格时不推算费用。
 
@@ -146,4 +147,4 @@ flowchart LR
 
 ## 数据库与版本范围
 
-本页描述 V1.1.0 已有实现。数据库文件不随源码发布；结构与初始化入口见 [DATABASE.md](DATABASE.md)。记忆衰减、跨天事件对齐和跨事件摘要的新版方案尚未实施。
+V1.2.0 沿用 SQLite、FTS5 和 sqlite-vec。前台按范围取候选并复核来源版本。后台更新事件版本、跨事件摘要和索引。[数据库结构](DATABASE.md) · [记忆生命周期](MEMORY-LIFECYCLE.md)

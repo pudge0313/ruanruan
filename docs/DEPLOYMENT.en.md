@@ -6,11 +6,11 @@ This repository deploys a character on the official Linux personal-WeChat client
 
 Follow this order: **host checks → build/offline validation → disabled configuration → desktop login → human scan and identity checks → preparation → activation**. Adapt host paths, interfaces, addresses and resource limits. Credentials and private media are supplied locally; this is not a zero-configuration package.
 
-## V1.1.0: fresh databases and existing installations
+## V1.2.0: fresh databases and existing installations
 
 The repository ships schema/migration/initialization code only. SQLite/SQLCipher files, WAL/SHM, account bindings, conversations, relationship values and vectors are excluded. Modules create local databases when first used. Initial fictional life values come from code, not a deployed instance. See [database architecture](DATABASE.en.md).
 
-Back up private runtime data before upgrading. A source update must not clear databases, reset intake cursors or repeat first-time activation. Software version 1.1.0 preserves the V2 persona core.
+Back up private runtime data before upgrading. A source update must not clear databases, reset intake cursors or repeat first-time activation. Software version 1.2.0 preserves the V2 persona core.
 
 ## 1. Dependencies and host checks
 
@@ -108,7 +108,7 @@ Your provider must support the configured models; report unavailable models. Use
   "providers": {
     "openai": {
       "baseUrl": "https://api.openai.com/v1",
-      "model": "gpt-6-sol",
+      "model": "gpt-6-luna",
       "reasoningEffort": "low",
       "useRoleModels": true
     }
@@ -134,6 +134,8 @@ Adapt these templates before installing:
 - `desktop/direct-network.sh`: physical egress, routing table/priorities, remote-management return routes and iptables backend. Check subnet conflicts.
 - Desktop/systemd units: project, data and Node paths; new-session working directory; the Windows launcher's SSH target.
 - Python units: `WCB_DESKTOP_DATA`. Prefer the per-user default `$HOME/.wechat-codex-desktop` initially, and keep every component consistent.
+
+Create `/etc/ruanruan/desktop-network.env` and set `WCB_WECHAT_SUBNET` to a private IPv4 CIDR unused by local, VPN and Docker routes. When upgrading an existing desktop, use its current subnet. The direct-network and GUI system units read the same file. For a manual `docker compose config` check, pass it with `--env-file`. Docker assigns the desktop its container address.
 
 WeChat uses physical-interface direct egress, separately from the model proxy. Change only this project's networking. **Start direct-network rules before the GUI service, rather than bypassing them with raw Compose startup.**
 
@@ -254,7 +256,7 @@ Interactive browser access holds the shared UI lock until the last connection cl
 | --- | --- |
 | Private media | Not supplied by the repository. Set `WCB_MEDIA_ROOT` to a real server directory with the expected catalog JSON and referenced images/videos/reactions, not a Windows mapped drive. Bridge and systemd workers need the variable; exporting it only in SSH is insufficient. Missing media yields empty local search while text chat remains available. `scripts/refresh-local-media.mjs --root` updates an existing catalog. |
 | Voice | The reader image includes ffmpeg/pilk; ASR additionally needs `app/providers/asr.json` and provider configuration. Missing service or failed decoding stays unknown. Transcripts may be wrong; a human accepts real voice behavior. |
-| Life heartbeat | `systemd/ruanruan-heartbeat.service` uses the character app, desktop runtime and same life ledger. API mode needs `providers/heartbeat.json`, with connection/credentials from `providers/openai-embeddings.json`. Local checks run about every seven minutes; model attempts are at least 45 minutes apart, capped at 24 per day. |
+| Life heartbeat | `systemd/ruanruan-heartbeat.service` uses the character app, desktop runtime and same life ledger. API mode needs `providers/heartbeat.json`, with connection/credentials from `providers/openai-embeddings.json`. Local checks run about every 15 minutes while awake and every two hours during sleep; model attempts are at least 45 minutes apart, capped at 24 per day. |
 | Character-city weather | Runs in the same life-daemon process every 15 minutes without another model call; chats only read the cache. The default is a Hangzhou city reference point (30.2741, 120.1551). After a move, set `<APP_DIRECTORY>/character-life/weather.json` to `{"location":{"city":"City name","latitude":LAT,"longitude":LON}}`. The next background check uses the new city; old-city cache is immediately ineligible. HTTPS access to `api.open-meteo.com` needs no weather API key. Requests time out after six seconds; failures do not block chats. `weather-cache.json` is rebuildable runtime data, excluded from releases. |
 | Images and vector recall | Require their provider configuration/credentials and existing reference assets. Report unavailable capabilities. Background calls have their own usage. |
 | Visual recovery / code repair | Controlled by `modelRecovery.enabled`, `autoRepair.enabled` in `database.json` and the repair service. Verify basic transport first, then configure budgets when enabling. |
@@ -276,16 +278,19 @@ Before updates, back up, build and validate offline, then wait for in-flight tas
 ## Copyable AI deployment prompt
 
 ```text
-Deploy this Ruanruan repository on the current Linux host. Complete the authorized automation.
-Read AGENTS.md, desktop/AGENTS.md, docs/DEPLOYMENT.en.md, desktop/README.md, package.json, Compose, installers and units. Inspect the real user, paths, dependencies, resources, interfaces and routing. Adapt template values narrowly; preserve unrelated projects.
-Deploy the official personal-WeChat character channel: read-only local DB intake and reviewed GUI sending. Install dependencies, build, run offline fixture tests, create disabled configuration and GENERATE.md/REVIEW.md links, and configure generation/review/revision from character-models.example.json. Keep credentials in private local 0600 files, never in output or Git. Report unavailable media, ASR, notifications and other optional services.
-Adapt this project's direct-network rules while preserving other containers and the model proxy. Install the manual-control socket/hook before starting only the login desktop. Provide a localhost SSH tunnel or trusted HTTPS endpoint.
-A human must scan the official client QR code, approve phone login, and verify both account identities plus the owner's unique contact label. Reuse verified local information, consolidate missing inputs, and continue independent work. After login run the reader installer and --prepare with automatic intake/sending disabled, then activate database transport after verification. Route synchronization enables multiple contacts/groups; owner binding is not an allowlist. If I require owner-only responses, implement and offline-test explicit filtering rather than claiming multiUser=false provides isolation.
-Do not run live model samples, send synthetic messages, click verification/appeal controls or blindly resend uncertain deliveries. I will perform live chat acceptance. Continue authorized reversible setup without requesting approval for each command.
-Deliver changed files, local config/data paths, offline results, start/stop/status/log commands, the browser entry, takeover/release instructions, optional capability status and exact remaining human steps. Distinguish offline validation, running services and confirmed delivery. Do not promise zero-configuration setup or complete live acceptance.
+Deploy V1.2.0 of https://github.com/Yaro-lu/ruanruan on this Linux host. Read README.en.md, AGENTS.md, desktop/AGENTS.md and docs/DEPLOYMENT.en.md first. Verify the checkout version and service user.
+1. Detect an existing installation and inspect runtimes, disk, memory, ports and Docker networks. Initialize fresh private data for a new install, or back up an existing one. Scope changes to this project.
+2. List the WeChat login, owner binding, model endpoint and optional services I need. Give me the local credential filenames and permissions so I can enter secrets on the host. Configure M0–M3 from the role example and report the effective provider, model, effort and transport.
+3. Install dependencies, build the desktop and run offline checks against temporary data. Configure persona V2, data paths, subnet, systemd and manual takeover. Start the login desktop and give me the local access URL.
+4. Wait for me to scan the QR code, approve on my phone and verify identities. Run --prepare with transport disabled. Verify the binding and intake position before activation. Use a normal message I initiate to verify intake, the reply and the server receipt. Enable optional capabilities as requested.
+5. Report the actual access URL, data and backup locations, service and log commands, offline results, service health, real delivery status and any remaining human steps.
 ```
 
 
 ### Optional features in this release
 
-The [live API](LIVE-API.md) uses a separate runtime directory. Proactive contact is disabled in the example configuration. Model IDs and reasoning options must exist on the selected endpoint; M0 and background life/consolidation roles are configured separately. The proposed memory redesign is not implemented in this release.
+The [live API](LIVE-API.md) uses a separate runtime directory. Proactive contact is disabled in the example configuration. Model IDs and reasoning options must exist on the selected endpoint; M0 and background life/consolidation roles are configured separately. The memory upgrade uses additive tables. New events accumulate in the background.
+
+## Optional container cleanup
+
+From the repository root, preview eligible workers with `python3 desktop/cleanup_containers.py`. To schedule cleanup, set the checkout path in `systemd/ruanruan-container-cleanup.service`, install that unit and its matching timer in the user systemd directory, reload it and enable the timer. At 04:45 Shanghai time it checks the project, service and management labels and removes only matching reader/OCR workers stopped for at least 24 hours.

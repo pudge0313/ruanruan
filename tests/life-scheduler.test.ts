@@ -76,6 +76,31 @@ test('one character heartbeat runs without a WeChat account and ignores busy or 
   assert.equal(f.life.usage(evening).attempts[0].status, 'committed');
 });
 
+test('a legacy pending checkpoint expires and the next eligible heartbeat can run', () => {
+  const f = fixture();
+  const scheduler = f.scheduler();
+  scheduler.poll();
+  const id = scheduler.activeJob()!;
+  const job = f.records.get(id)!;
+  delete job.life!.deadlineAt;
+  delete job.life!.latestStartAt;
+  f.statuses.set(id, { state: 'pending', phase: 'waiting', updatedAt: job.createdAt });
+  let cancelled: string | undefined;
+  Object.assign(f.jobs, { cancel: (jobId: string) => {
+    cancelled = jobId;
+    f.complete(jobId, { replyText: '', commands: [], fileChanges: [] }, 'stopped');
+  } });
+  f.advance(5 * 60_000);
+  const resumed = f.scheduler();
+  resumed.poll();
+  assert.equal(cancelled, id);
+  assert.equal(resumed.poll().finishedJobId, id);
+  assert.equal(resumed.activeJob(), undefined);
+  f.advance(40 * 60_000);
+  resumed.poll();
+  assert.equal(f.launches(), 2);
+});
+
 test('restarting or reattaching the scheduler collects one existing worker without another model generation', () => {
   const f = fixture();
   const first = f.scheduler();

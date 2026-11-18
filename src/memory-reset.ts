@@ -10,6 +10,7 @@ import { atomicWrite, type Job } from './jobs.js';
 import { THREAD_FIELDS, type Session } from './session.js';
 import { createSemanticMemory, type MemoryDocument } from './semantic-memory.js';
 import { readPersonMemoryResets, type PersonMemoryReset } from './person-memory-reset.js';
+import { createMemoryEventStore } from './memory-events.js';
 import { createMemoryFactStore, type MemoryScope } from './memory-fact-store.js';
 import { createIdentityStore } from './identity.js';
 import type { PersonContext } from './wechat/channel.js';
@@ -36,6 +37,7 @@ function clearScopedFacts(directory: string, scopes: MemoryScope[], subjectIds?:
   const removed = new Set<string>();
   if (!existsSync(join(directory, 'memory-facts.sqlite3'))) return removed;
   const store = createMemoryFactStore(directory);
+  store.migrate();
   for (;;) {
     const batch = store.search({ scopes, subjectIds, includeHistory: true, limit: 500 });
     if (!batch.length) break;
@@ -110,6 +112,7 @@ export function resetCompanionData(account: ResetAccount, directory = DATA_DIR, 
   const personScope = resetFactScope(person, directory);
   if (personScope) factScopes.push(personScope);
   const factsForgotten = clearScopedFacts(directory, factScopes).size;
+  const eventsForgotten = factScopes.reduce((count, scope) => count + createMemoryEventStore(directory).forgetScope(scope), 0);
   let messagesRemoved = 0;
   let watermark = plan.session.conversationAfter ?? 0;
   for (const journal of plan.journals) {
@@ -166,7 +169,7 @@ export function resetCompanionData(account: ResetAccount, directory = DATA_DIR, 
   const remaining = previewCompanionReset(account, directory);
   assert.equal(remaining.messages, 0);
   assert.equal(remaining.jobSnapshots, 0);
-  return { cleared: true, messagesRemoved, factsForgotten, personalJobSnapshotsRemoved: plan.jobs.length,
+  return { cleared: true, messagesRemoved, factsForgotten, eventsForgotten, personalJobSnapshotsRemoved: plan.jobs.length,
     relationship: 'stranger_start', semanticIndexesCleared: true, chatThreadReset: true,
     preserved: ['persona', 'character-life', 'providers', 'work-memory', 'media-state'] };
 }
@@ -231,6 +234,8 @@ export function resetPersonData(target: ResetPersonTarget, directory = DATA_DIR)
   const factScope: MemoryScope = { kind: 'group', id: JSON.stringify([target.platform, target.channelAccountId, target.roomId]) };
   const forgottenDocuments = clearScopedFacts(directory, [factScope], [target.personId], plan.before);
   counts.factsForgotten = forgottenDocuments.size;
+  const events = createMemoryEventStore(directory);
+  events.forgetScope(factScope, target.personId); events.forgetSources(factScope, [...ids]);
   const previous = readPersonMemoryResets(directory);
   const old = previous.find(row => row.personId === target.personId && row.roomId === target.roomId);
   const reset: PersonMemoryReset = { personId: target.personId, channelAccountId: target.channelAccountId,

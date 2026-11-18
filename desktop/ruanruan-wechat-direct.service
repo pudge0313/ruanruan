@@ -5,6 +5,7 @@ Wants=network-online.target
 Requires=docker.service
 
 [Service]
+EnvironmentFile=/etc/ruanruan/desktop-network.env
 Type=oneshot
 ExecStart=/bin/bash /PATH/TO/ruanruan/desktop/direct-network.sh
 RemainAfterExit=yes

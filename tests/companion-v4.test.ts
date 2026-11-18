@@ -65,7 +65,9 @@ test('plain conversation migrates once, keeps native history, and never saves an
   assert.equal(calls[0].threadId, undefined);
   assert.equal(calls[1].threadId, 'clean-chat');
   assert.doesNotMatch(calls[0].developerInstructions!, /WCB_MEMORY|每轮必须/);
-  assert.match(calls[1].prompt, /时间与连续状态/);
+  assert.match(calls[0].prompt, /时间与连续状态/);
+  assert.match(calls[1].prompt, /变化部分/);
+  assert.ok(calls[1].turnFacts?.state.continuity, 'the full continuity evidence is still supplied to review');
   assert.deepEqual(memory.load().recent, []);
   assert.deepEqual(memory.load().notes, []);
 });
@@ -97,7 +99,7 @@ test('a resumed photo follow-up receives the latest accepted scene and refreshed
   const runner = async (options: CodexRunOptions) => {
     assert.equal(options.threadId, 'existing-scene');
     assert.equal(options.injectDeveloperInstructionsOnResume, calls++ === 0);
-    assert.match(options.prompt, /最近已确认发送的相册画面/);
+    assert.ok(options.turnFacts?.state.sentMedia, 'accepted photo evidence is still available on a resumed turn');
     const completeFacts = JSON.stringify(options.turnFacts);
     assert.match(completeFacts, /靠着抱枕歇会儿/);
     assert.match(completeFacts, /"liveCapture":false/);
@@ -216,7 +218,7 @@ test('a partial fact correction remains complete after transient state expires, 
   const prompt = restored.prepareTurn('钓鲫鱼的安排', true).text;
   assert.match(prompt, /周六不去，改周日/);
   assert.match(prompt, /周六钓鲫鱼，用玉米/);
-  assert.match(prompt, /用户对自己经历的纠正优先/);
+  assert.match(prompt, /priorSources仅补足未被最新更正改变的细节/);
   const host = createWechatTools('bot', 'owner', { memoryRoot: root, directory: root });
   const recalled: any = await host.call('memory_recall', { query: '鲫鱼玉米' });
   assert.equal(recalled.notes[0].source.messageId, 'correction-input');

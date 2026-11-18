@@ -22,12 +22,8 @@ services:
     memswap_limit: 2g
     cpus: 1.0
     cpu_shares: 256
-    dns:
-      - 223.5.5.5
-      - 119.29.29.29
     networks:
-      direct:
-        ipv4_address: 10.203.77.2
+      - direct
     logging:
       driver: json-file
       options:
@@ -40,4 +36,4 @@ networks:
       com.docker.network.bridge.name: br-rr-wechat
     ipam:
       config:
-        - subnet: 10.203.77.0/24
+        - subnet: "${WCB_WECHAT_SUBNET:?Set WCB_WECHAT_SUBNET to an unused private IPv4 subnet}"

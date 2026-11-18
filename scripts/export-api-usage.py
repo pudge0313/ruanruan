@@ -126,11 +126,19 @@ def export_day(day,roots):
         if not path.exists() or path.resolve() in databases:continue
         databases.add(path.resolve());db=readonly(path)
         try:
-            for record in db.execute('SELECT id,at,status,usage FROM attempts WHERE at>=? AND at<?',(start,end)):
-                row=dict(record)
-                if row['id'] in life_jobs:continue
-                value=json.loads(row['usage']) if row.get('usage') else {}
-                add('life:'+row['id'],row['at'],'life',row['id'],value.get('provider'),value.get('model'),value,row['status'],path)
+            for table in ('attempts', 'dream_attempts'):
+                if not db.execute('SELECT 1 FROM sqlite_master WHERE type=? AND name=?',('table',table)).fetchone():continue
+                query=f'''SELECT id,at,status,usage FROM {table} WHERE
+                    coalesce(json_extract(usage,'$.replayRecordedAt'),at)>=? AND
+                    coalesce(json_extract(usage,'$.replayRecordedAt'),at)<?'''
+                for record in db.execute(query,(start,end)):
+                    row=dict(record)
+                    if row['id'] in life_jobs:continue
+                    value=json.loads(row['usage']) if row.get('usage') else {}
+                    replay=value.get('replayRecordedAt')
+                    if table=='dream_attempts' and replay is None:continue
+                    add('life:'+row['id'],replay if replay is not None else row['at'],'life_replay' if replay is not None else 'life',
+                        row['id'],value.get('provider'),value.get('model'),value,row['status'],path)
         except sqlite3.Error as error:warnings.append('Life usage unavailable: '+str(path)+' ('+type(error).__name__+')')
         finally:db.close()
     groups={}

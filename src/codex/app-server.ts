@@ -33,6 +33,9 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
   let finished = false;
   let cancelled = false;
   let timedOut = false;
+  let stalled = false;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const runningCommands = new Set<string>();
   let firstEventMs: number | undefined;
   let answerMs: number | undefined;
   let firstTokenMs: number | undefined;
@@ -60,11 +63,20 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
     send({ id, method, params });
   });
   const emit = (event: any) => { events.push(JSON.stringify(event)); options.onEvent?.(event); };
+  function recordProgress() {
+    if (!options.idleTimeoutMs || finished || cancelled) return;
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      stalled = true;
+      emit({ type: 'work.no_progress' });
+      abort();
+    }, options.idleTimeoutMs * (runningCommands.size ? 5 : 1));
+  }
   function finish(error?: string) {
     if (finished) return;
     if (steering) { completion = { error }; return; }
     finished = true;
-    clearTimeout(timer); clearTimeout(grace); clearInterval(steerTimer);
+    clearTimeout(timer); clearTimeout(idleTimer); clearTimeout(grace); clearInterval(steerTimer);
     options.signal?.removeEventListener('abort', abort);
     // After a steer, only the final answer belongs to the combined request.
     // Earlier unsent drafts remain in the native transcript, not in WeChat.
@@ -74,8 +86,9 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
         || !events.slice(index + 1).some(next => { const later = JSON.parse(next); return later.type === 'item.completed' && later.item?.type === 'agent_message' && later.item.phase !== 'commentary'; });
     }) : events;
     const parsed = parseCodexOutput(outputEvents.join('\n'), '', 0);
-    const failure = error ?? (cancelled ? '任务已停止；已完成的操作不会自动撤销。' : undefined);
-    resolveTurn({ inputTokens: parsed.inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens, contextTokens, contextWindow, threadId,
+    const failure = stalled ? 'Codex 长时间没有进展，已请求中止，请先核查原任务。' :
+      error ?? (cancelled ? '任务已停止；已完成的操作不会自动撤销。' : undefined);
+    resolveTurn({ compactions: parsed.compactions, inputTokens: parsed.inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens, contextTokens, contextWindow, threadId,
       ...(usageEvents.length?tokenUsage(sumReportedUsage(usageEvents.map(value=>tokenUsage(value.last)))):{}),
       ...(usageEvents.length?{usageDetails:{source:'codex-app-server',scope:usageEvents.every(value=>value.total)?'reported_requests':'last_request',
         raw:usageEvents,observedCalls:usageEvents.length}}:{}),
@@ -89,7 +102,7 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
       acceptedInputIds,
       replyText: parsed.replyText, commands: parsed.commands, fileChanges: parsed.fileChanges,
       timing: { elapsedMs: Date.now() - startedAt, firstEventMs, answerMs, firstTokenMs, transport: 'app-server' },
-      error: failure });
+      error: failure, ...(stalled ? { stalled } : {}) });
     for (const item of pending.values()) { clearTimeout(item.timer); item.reject(new Error(failure ?? 'Codex 本轮已结束')); }
     pending.clear();
     connection.end();
@@ -116,6 +129,7 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
   function finishPending() { if (completion) finish(completion.error); }
   function abort() {
     cancelled = true;
+    clearTimeout(idleTimer);
     if (!submitted) { finish('任务已停止；未启动执行。'); return; }
     void interrupt();
     grace ??= setTimeout(() => finish('停止请求已发出但轮次尚未确认结束；请核查原线程，未自动重跑。'), 15000);
@@ -159,6 +173,12 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
     }
     const p = message.params ?? {};
     if (!submitted || p.threadId !== threadId || (turnId && p.turnId && p.turnId !== turnId)) return;
+    if (p.item?.type === 'commandExecution' && typeof p.item.id === 'string') {
+      if (message.method === 'item/started') runningCommands.add(p.item.id);
+      if (message.method === 'item/completed') runningCommands.delete(p.item.id);
+    }
+    if (message.method === 'turn/started' || message.method === 'item/started' || message.method === 'item/completed'
+        || /^item\/(agentMessage|reasoning|commandExecution)\/.*[dD]elta$/.test(message.method ?? '')) recordProgress();
     if (message.method === 'turn/started') {
       turnId = p.turn.id;
       if (cancelled) void interrupt();
@@ -199,7 +219,7 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
   if (options.signal?.aborted) abort();
   if (options.timeoutMs && options.timeoutMs > 0) timer = setTimeout(() => { timedOut = true; abort(); }, options.timeoutMs);
   try {
-    await request('initialize', { clientInfo: { name: options.profile === 'companion' || (options.timeoutMs ?? 0) > 0
+    await request('initialize', { clientInfo: { name: options.profile === 'companion' || (options.timeoutMs ?? 0) > 0 || options.idleTimeoutMs
       ? 'wechat_codex_bounded' : 'wechat_codex', version: '1.0.0' }, capabilities: { experimentalApi: true } });
     send({ method: 'initialized', params: {} });
     const loaded = await request(threadId ? 'thread/resume' : 'thread/start', {
@@ -224,6 +244,7 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
     const text = options.threadId && options.injectDeveloperInstructionsOnResume && options.developerInstructions
       ? `[微信入口配置更新]\n${options.developerInstructions}\n[/微信入口配置更新]\n\n${options.prompt}` : options.prompt;
     submitted = true;
+    recordProgress();
     if (operation === 'compact') {
       await request('thread/compact/start', { threadId });
       return await done;

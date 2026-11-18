@@ -35,13 +35,15 @@ export function createHeartbeatLog(directory: string, metrics: Metrics, context?
       return !row || at - Number(row.at) >= interval;
     });
   }
-  function record(at: number, before: Sample, attemptId?: string) {
+  function record(at: number, before: Sample, attemptId?: string, waiting?: string) {
     const after = capture();
     return use(db => {
       const prior = db.prepare('SELECT value FROM heartbeats ORDER BY at DESC,rowid DESC LIMIT 1').get();
       const last = prior ? JSON.parse(String(prior.value)) : undefined;
       const id = attemptId ?? randomUUID();
-      const entry = { id, at, kind: attemptId ? 'started' : 'check', attemptId, before, after, context: context?.(at),
+      const detail = context?.(at);
+      const entry = { id, at, kind: attemptId ? 'started' : 'check', attemptId, before, after,
+        context: waiting && detail && typeof detail === 'object' ? { ...detail, waiting } : detail,
         previous: last ? { at: last.finishedAt ?? last.at, after: last.after, context: last.context } : undefined };
       db.prepare('INSERT INTO heartbeats VALUES(?,?,?)').run(id, at, JSON.stringify(entry));
       return entry;

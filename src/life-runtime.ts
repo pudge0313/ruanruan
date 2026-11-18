@@ -7,14 +7,15 @@ import { runCodex, type CodexRunOptions, type CodexRunResult } from './codex/bri
 import {tokenUsage} from './usage.js';
 
 export function lifeRuntime(directory = DATA_DIR) {
-  let value: { backend?: string; apiModel?: string; codexModel?: string;reasoningEffort?:string } = {};
+  let value: { backend?: string; apiModel?: string; codexModel?: string;reasoningEffort?:string; experienceVersion?:1|2 } = {};
   try { value = JSON.parse(readFileSync(join(directory, 'providers', 'heartbeat.json'), 'utf8')); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Invalid heartbeat configuration'); }
   if (value.backend !== undefined && !['api', 'codex'].includes(value.backend)) throw new Error('Invalid heartbeat backend');
   if(value.reasoningEffort!==undefined&&!['low','medium','high'].includes(value.reasoningEffort))throw new Error('Invalid heartbeat reasoning effort');
   const provider = value.backend === 'api' ? 'api' : 'codex';
   return { provider, model: provider === 'api' ? value.apiModel ?? 'gpt-6-luna' : value.codexModel ?? 'gpt-6-luna',
-    reasoningEffort: (value.reasoningEffort??'low') as 'low'|'medium'|'high', serviceTier: 'default' } as const;
+    reasoningEffort: (value.reasoningEffort??'low') as 'low'|'medium'|'high', serviceTier: 'default',
+    ...(value.experienceVersion === 2 ? {experienceVersion:2 as const} : {}) } as const;
 }
 
 // The same life prompt and outcome validation are used on both providers.
