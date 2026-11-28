@@ -1,0 +1,20 @@
+[Unit]
+Description=Ruanruan reply policy admin UI
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/deploy/ruanruan
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=TZ=Asia/Shanghai
+Environment=WCB_DATA_DIR=/home/deploy/.wechat-codex-desktop/app
+Environment=RUANRUAN_ADMIN_TOKEN=<RUANRUAN_ADMIN_TOKEN>
+ExecStart=/usr/local/bin/node --max-old-space-size=192 /home/deploy/ruanruan/dist-desktop/src/reply-admin.js
+UMask=0077
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target
