@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily relationship style distillation
+
+[Timer]
+OnCalendar=*-*-* 05:40:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

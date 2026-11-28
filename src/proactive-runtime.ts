@@ -4,6 +4,7 @@ import { cpus, homedir, loadavg } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { DATA_DIR } from './constants.js';
 import { createProactiveStore, proactiveDay, proactiveLifePause, readProactiveLifePause, type ProactiveAttempt, type ProactiveCandidate } from './proactive.js';
+import { loadReplyPolicy } from './desktop/reply-policy.js';
 import { loadDesktopConfig } from './desktop/config.js';
 import { createDesktopStore } from './desktop/store.js';
 import { createDesktopSender } from './desktop/channel.js';
@@ -60,7 +61,7 @@ export function createProactiveRuntime(base:ChannelAccount,runtimes:()=>{account
   const enabled=()=>{try{return JSON.parse(readFileSync(join(DATA_DIR,'proactive.json'),'utf8')).enabled===true;}catch{return false;}};
   const store=()=>createDesktopStore(loadDesktopConfig());
   function available(initial=false) {
-    if(stopped||!enabled()||deploymentHeld()||foregroundBusy()
+    if(stopped||!enabled()||loadReplyPolicy().globalPaused||deploymentHeld()||foregroundBusy()
       ||readProactiveLifePause(join(DATA_DIR,'character-life')))return false;
     const health=JSON.parse(readFileSync(join(dirname(DATA_DIR),'transport-health.json'),'utf8'));
     if(health.phase!=='running'||!health.receiveEnabled||health.sendBlocked||Date.now()-health.updatedAt>30000)return false;
@@ -86,11 +87,11 @@ export function createProactiveRuntime(base:ChannelAccount,runtimes:()=>{account
     }
   }
   function candidates(now:number, thought?: ReturnType<ReturnType<typeof createMemoryStore>['life']['snapshot']>['shareThought']):ProactiveCandidate[] {
-    const config=loadDesktopConfig(),list:ProactiveCandidate[]=[];
+    const config=loadDesktopConfig(),policy=loadReplyPolicy(),list:ProactiveCandidate[]=[];
     for(const {account:old,session} of runtimes()) {
       const context=session.chatContext,peer=session.jobFromUserId??old.userId;
       if(!context||context.kind!=='private'||session.chatMode!=='companion'||session.queuePaused||!session.jobContextToken
-        ||!(peer===config.ownerPeerId||config.multiUser&&config.contacts.some(c=>c.peerId===peer&&c.kind==='private')))continue;
+        ||!(peer===config.ownerPeerId||config.multiUser&&config.contacts.some(c=>c.peerId===peer&&c.kind==='private'))||policy.contacts[context.conversationId]?.mode==='pause')continue;
       const account=conversationAccount(base,peer,context),memory=createMemoryStore(account.accountId,undefined,account.person);
       const rows=createConversationStore(account.accountId,peer).recent(200,'companion').filter(r=>r.seq>(session.conversationAfter??0)&&r.at<=now);
       const incoming=rows.filter(r=>r.direction==='in'),outgoing=rows.filter(r=>r.direction==='out'&&(r.payload as any)?.desktop_receipt?.database?.serverId);

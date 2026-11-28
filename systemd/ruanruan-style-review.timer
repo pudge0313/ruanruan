@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly persona style self-review
+
+[Timer]
+OnCalendar=Sun *-*-* 04:30:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

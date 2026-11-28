@@ -14,6 +14,8 @@ import { loadDesktopConfig } from './desktop/config.js';
 import {desktopReplyContext} from './desktop/database-proof.js';
 import { createWechatChannel } from './wechat/channel-factory.js';
 import { applyEntryRole, conversationAccount, conversationScene, entryAllowsCommands, entryProfile,retireLegacyGroupSession } from './conversation-scope.js';
+import { replyPolicyGate } from './desktop/reply-policy.js';
+import { personStyleHint } from './evolution/style-profile.js';
 import { channelKind } from './wechat/channel.js';
 import type { ChannelAccount, ChannelCallbacks, IncomingMessage, WechatSender } from './wechat/channel.js';
 import { buildCodexPrompt, cleanupTempFiles, extractFirstSupportedMedia, extractText, prepareMediaForCodex, type MediaPreparationDeps } from './wechat/media.js';
@@ -204,6 +206,9 @@ async function runDaemon(): Promise<void> {
     onMessage: async msg => {
       if (!msg.from_user_id || (base.transport !== 'desktop' && !isAccountOwner(base.userId,msg.from_user_id))) return;
       if (base.transport === 'desktop' && !msg.chatContext && msg.from_user_id !== base.userId) return;
+      const gate = base.transport === 'desktop' && msg.chatContext
+        ? replyPolicyGate(msg.chatContext, msg.from_user_id === base.userId) : undefined;
+      if (gate?.blocked) { logger.info('Reply blocked by contact policy', { conversationId: gate.conversationId }); return; }
       proactive?.onMessage(msg);
       const {session,sender} = runtime(msg.from_user_id,base.transport==='desktop'?msg.chatContext:undefined);
       const account=conversationAccount(base,msg.from_user_id,base.transport==='desktop'?msg.chatContext:undefined);
@@ -607,6 +612,8 @@ async function sendToCodex(
     if (scene) {
       entry.developerInstructions += '\n\n'+scene;
       entry.characterFacts = (entry.characterFacts??'')+'\n\n'+scene;
+      const styleHint = currentChat ? personStyleHint(currentChat.conversationId) : '';
+      if (styleHint) entry.characterFacts = (entry.characterFacts??'')+'\n\n'+styleHint;
     }
     const scope = profile === 'work' ? workSession(session) : { ...session,chatContext:currentChat };
     const chatDirectory = join(DATA_DIR, 'chat-workspace');

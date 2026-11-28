@@ -1,0 +1,11 @@
+[Unit]
+Description=Ruanruan evolution job
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/deploy/ruanruan
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=TZ=Asia/Shanghai
+Environment=WCB_DATA_DIR=/home/deploy/.wechat-codex-desktop/app
+UMask=0077
+ExecStart=/usr/local/bin/node /home/deploy/ruanruan/dist-desktop/src/evolution/style-apply.js
